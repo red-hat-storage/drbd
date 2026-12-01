@@ -211,6 +211,20 @@ static inline void drbd_nl_legacy_exit(void) { }
 int drbd_nl_drbd2_init(void);
 void drbd_nl_drbd2_exit(void);
 
+/*
+ * The generated parsers of the "drbd" family store the return value of
+ * nla_strscpy() as a string's length. Their policies admit a string as
+ * long as its buffer, which nla_strscpy() truncates, returning -E2BIG.
+ * That is the only way a stored length can exceed the buffer size; a
+ * length equal to it is legitimate (the receiver stores strlen() + 1 of
+ * the peer's verify and csums algorithms), so only a just parsed
+ * attribute can trip this.
+ */
+static inline bool drbd_nl_str_truncated(u32 len, size_t size)
+{
+	return len > size;
+}
+
 static inline int drbd_adm_overlay_disk_conf(struct drbd_adm_ctx *ctx, struct drbd_disk_conf *c)
 { return ctx->d->overlay(ctx, DRBD_NL_SET_DISK_CONF, c); }
 
@@ -359,6 +373,8 @@ int drbd_dump_paths_done(struct netlink_callback *cb);
 int drbd_dump_initial_state(struct sk_buff *skb, struct netlink_callback *cb,
 			    const struct drbd_nl_dialect *dialect, unsigned int seq);
 int drbd_dump_initial_state_done(struct netlink_callback *cb);
+
+void resource_to_info(struct drbd_resource_info *info, struct drbd_resource *resource);
 
 /* Statistics of a live object, for the dumps and for the notifications. */
 void resource_to_statistics(struct drbd_resource_statistics *s, struct drbd_resource *resource);

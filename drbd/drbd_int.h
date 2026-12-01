@@ -425,6 +425,8 @@ struct drbd_request {
 	spinlock_t rq_lock;
 	unsigned int local_rq_state;
 	u16 net_rq_state[DRBD_NODE_ID_MAX];
+	/* connection->session_nr when RQ_NET_SENT was set for that peer */
+	u8 sent_session[DRBD_NODE_ID_MAX];
 
 	/* for reclaim from transfer log */
 	struct rcu_head rcu;
@@ -665,6 +667,7 @@ enum device_flag {
 	RESTORE_QUORUM,		/* Restore quorum when we have the same members as before */
 	RESTORING_QUORUM,	/* sanitize_state() -> finish_state_change() */
 	LEGACY_84_MD,
+	DEGR_WFC_T_84,		/* 8.4 md: USE_DEGR_WFC_T for a new peer device */
 	BDEV_FROZEN,		/* called bdev_freeze(), needs bdev_thaw() on resume-io */
 	CBT_BITMAPS_FLUSHED,	/* cbt-flush wrote the bitmap during this suspend-io */
 	RS_DEPTH_WAITERS,	/* a peer device has RS_DEPTH_DEFERRED set */
@@ -792,14 +795,24 @@ enum peer_device_flag {
 				 * must stay below 32 so get_work_bits() finds it in
 				 * flags[0] on 32-bit kernels.
 				 */
+	WF_BITMAP_T_CHECK,	/* worker: check whether WFBitMapT waits for a bitmap
+				 * the peer never sends
+				 */
+	REPL_STATE_CONFLICT,	/* worker: drbd_send_state() held back a state the
+				 * peer announced as well
+				 */
 	INITIAL_STATE_SENT,
 	INITIAL_STATE_RECEIVED,
 	RECONCILIATION_RESYNC,
+	RECONCILE_UNSTABLE_TARGET, /* WFBitMapT by the after-unstable reconcile of
+				    * equal-UUID bits the peer holds
+				    */
 	RECONCILE_PENDING,	/* post-loss reconcile owed, not yet armed;
 				 * bridges loss -> RECONCILIATION_RESYNC
 				 */
 	BITMAP_HELD_AT_PRIMARY_LOSS, /* had bits before the last lost primary */
 	UNSTABLE_RESYNC,	/* Sync source went unstable during resync. */
+	WF_BITMAP_T_WATCHED,	/* drbd_resync() decided L_WF_BITMAP_T on its own */
 	PEER_UPGRADE_PREDICTED,	/* Recorded the peer UpToDate before its P_STATE */
 	SEND_UUIDS_PEER_ATTACH,	/* Peer attached: receiver or worker, whichever is
 				 * first, sends P_UUIDS and P_STATE before we decide
@@ -1457,6 +1470,8 @@ struct drbd_connection {
 	unsigned int epochs;
 
 	unsigned long last_reconnect_jif;
+	/* incremented each time this connection reaches C_CONNECTED */
+	u8 session_nr;
 	/* empty member on older kernels without blk_start_plug() */
 	struct blk_plug receiver_plug;
 	struct drbd_thread receiver;
@@ -1626,17 +1641,34 @@ struct drbd_connection {
 		bool sent_lost_node;
 	} reconcile_handshake;
 
+	/*
+	 * The peer's position in a lost primary's change stream that
+	 * receive_peer_dagtag() last decided on. The peer answers our answer
+	 * with the same position, and that is not decided again.
+	 * lost_node_id == -1 if none.
+	 */
+	struct {
+		u64 dagtag_sector;
+		int lost_node_id;
+	} reconcile_decided;
+
 	unsigned int peer_node_id;
 
 	struct drbd_mutable_buffer reassemble_buffer;
-	union {
-		u8 bytes[8];
-		struct p_block_ack block_ack;
-		struct p_barrier_ack barrier_ack;
-		struct p_confirm_stable confirm_stable;
-		struct p_peer_ack peer_ack;
-		struct p_peer_block_desc peer_block_desc;
-		struct p_twopc_reply twopc_reply;
+	struct { /* one meta packet: header and payload */
+		struct p_header100 header;
+		union {
+			struct p_block_ack block_ack;
+			struct p_ov_result ov_result;
+			struct p_barrier_ack barrier_ack;
+			struct p_confirm_stable confirm_stable;
+			struct p_req_state_reply req_state_reply;
+			struct p_delay_probe93 delay_probe;
+			struct p_peer_ack peer_ack;
+			struct p_peer_block_desc peer_block_desc;
+			struct p_twopc_reply twopc_reply;
+			struct p_flush_forward flush_forward;
+		} payload;
 	} reassemble_buffer_bytes;
 
 	/* Used when a network namespace is removed to track all connections
@@ -1699,6 +1731,8 @@ struct drbd_peer_device {
 	enum drbd_repl_state start_resync_side;
 	enum drbd_repl_state last_repl_state; /* What we received from the peer */
 	struct timer_list start_resync_timer;
+	struct timer_list wf_bitmap_t_timer;
+	unsigned long wf_bitmap_t_since; /* jiffies when we entered L_WF_BITMAP_T */
 	struct drbd_work resync_work;
 	struct timer_list resync_timer;
 	struct drbd_work propagate_uuids_work;
@@ -1784,6 +1818,19 @@ struct drbd_peer_device {
 	atomic64_t ov_left; /* in bits */
 	unsigned long ov_skipped; /* in bits */
 	u64 rs_start_uuid;
+	/* A primary's new current UUID received while resync target of this
+	 * peer, and this peer's current UUID it was received on top of.
+	 * Adopted at resync end, see drbd_uuid_adopt_deferred().
+	 */
+	u64 deferred_current_uuid;
+	u64 deferred_base_uuid;
+	/* The nodes the primary did not reach when it created that UUID. */
+	u64 deferred_weak_nodes;
+	/* Counts the entries into SyncTarget, PausedSyncT or Behind.  A UUID
+	 * deferred in one such period is not adopted at the end of a later one.
+	 */
+	unsigned int deferral_period;
+	unsigned int deferred_period;
 
 	u64 current_uuid;
 	u64 bitmap_uuids[DRBD_PEERS_MAX];
@@ -1937,6 +1984,12 @@ struct drbd_device {
 		bool has_c_min_rate;
 		u32 c_min_rate;
 	} pending_peer_device_conf_84;
+	/*
+	 * pause-sync before the first connect (drbd_nl_84.c). Not part of
+	 * the stash above: like 8.4's user_isp it survives a detach.
+	 * Protected by resource->adm_mutex.
+	 */
+	bool pending_resync_susp_user_84;
 
 	/*
 	 * The fused SIB_STATE_CHANGE DRBD_EVENT (drbd_nl_84.c) this device owes
@@ -2240,6 +2293,7 @@ int drbd_send_state(struct drbd_peer_device *peer_device,
 int drbd_send_current_state(struct drbd_peer_device *peer_device);
 void drbd_send_uuids_peer_attach(struct drbd_peer_device *peer_device);
 int drbd_send_sync_param(struct drbd_peer_device *peer_device);
+void drbd_record_peer_verify_alg(struct drbd_peer_device *peer_device);
 int drbd_send_out_of_sync(struct drbd_peer_device *peer_device,
 			  sector_t sector, unsigned int size);
 int drbd_send_block(struct drbd_peer_device *peer_device,
@@ -2291,7 +2345,7 @@ int drbd_md_write(struct drbd_device *device,
 int drbd_md_sync(struct drbd_device *device);
 int drbd_md_sync_if_dirty(struct drbd_device *device);
 void drbd_uuid_received_new_current(struct drbd_peer_device *from_pd, u64 val,
-				    u64 weak_nodes);
+				    u64 previous, u64 weak_nodes);
 void drbd_uuid_set_bitmap(struct drbd_peer_device *peer_device, u64 uuid);
 void __drbd_uuid_set_bitmap(struct drbd_peer_device *peer_device, u64 val);
 void _drbd_uuid_set_bitmap(struct drbd_peer_device *peer_device, u64 val);
@@ -2305,6 +2359,7 @@ int drbd_day0_node_id(struct drbd_md *md, int exclude);
 void drbd_uuid_resync_starting(struct drbd_peer_device *peer_device);
 void drbd_uuid_resync_starting_source(struct drbd_peer_device *peer_device);
 u64 drbd_uuid_resync_finished(struct drbd_peer_device *peer_device);
+void drbd_uuid_adopt_deferred(struct drbd_peer_device *peer_device);
 int drbd_uuid_detect_finished_resyncs(struct drbd_peer_device *peer_device);
 bool drbd_uuid_set_exposed(struct drbd_device *device, u64 val, bool log);
 u64 drbd_weak_nodes_device(struct drbd_device *device);
@@ -2686,6 +2741,8 @@ void drbd_transport_shutdown(struct drbd_connection *connection,
 void drbd_transport_drain(struct drbd_connection *connection);
 void drbd_transport_abort_drain(struct drbd_connection *connection);
 void drbd_destroy_connection(struct kref *kref);
+struct crypto_shash *drbd_alloc_digest(struct drbd_connection *connection, const char *name,
+				       const char *option, bool from_peer);
 void conn_free_crypto(struct drbd_connection *connection);
 
 /* drbd_req */
@@ -2778,6 +2835,7 @@ void drbd_md_put_buffer(struct drbd_device *device);
 int drbd_md_sync_page_io(struct drbd_device *device,
 			 struct drbd_backing_dev *bdev, sector_t sector,
 			 enum req_op op);
+int drbd_md_flush_backing_dev(struct drbd_device *device);
 bool drbd_al_active(struct drbd_device *device, sector_t sector,
 		    unsigned int size);
 void drbd_ov_out_of_sync_found(struct drbd_peer_device *peer_device,
@@ -2838,6 +2896,9 @@ bool drbd_flush_connect_needs_restart(struct drbd_resource *resource);
 void drbd_flush_ack_for_lost_peer(struct drbd_connection *lost_connection);
 void resync_timer_fn(struct timer_list *t);
 void start_resync_timer_fn(struct timer_list *t);
+void wf_bitmap_t_timer_fn(struct timer_list *t);
+unsigned long drbd_wf_bitmap_t_timeout(struct drbd_connection *connection);
+void drbd_abandon_wf_bitmap_t(struct drbd_connection *connection);
 
 int drbd_unmerge_discard(struct drbd_peer_request *peer_req_main,
 			 struct list_head *list);
@@ -2893,6 +2954,7 @@ void drbd_queue_update_peers(struct drbd_peer_device *peer_device,
 			     sector_t sector_start, sector_t sector_end);
 int drbd_issue_discard_or_zero_out(struct drbd_device *device, sector_t start,
 				   unsigned int nr_sectors, int flags);
+bool can_do_reliable_discards(struct drbd_device *device);
 int drbd_send_ack_be(struct drbd_peer_device *peer_device,
 		     enum drbd_packet cmd, sector_t sector, int size,
 		     u64 block_id);
@@ -2927,8 +2989,6 @@ void drbd_rs_depth_exempt(struct drbd_device *device, struct drbd_interval *inte
 void drbd_conflict_submit_peer_write(struct drbd_peer_request *peer_req);
 int drbd_submit_peer_request(struct drbd_peer_request *peer_req);
 void drbd_cleanup_after_failed_submit_peer_write(struct drbd_peer_request *peer_req);
-void drbd_cleanup_peer_requests_wfa(struct drbd_device *device,
-				    struct list_head *cleanup);
 void drbd_remove_peer_req_interval(struct drbd_peer_request *peer_req);
 int drbd_free_peer_reqs(struct drbd_connection *connection,
 			struct list_head *list);
@@ -3335,9 +3395,24 @@ static inline bool repl_is_sync_target(enum drbd_repl_state repl_state)
 	return repl_state == L_SYNC_TARGET || repl_state == L_PAUSED_SYNC_T;
 }
 
+/* The states in which drbd_uuid_received_new_current() defers. */
+static inline bool repl_defers_current_uuid(enum drbd_repl_state repl_state)
+{
+	return repl_is_sync_target(repl_state) || repl_state == L_BEHIND;
+}
+
 static inline bool repl_is_sync_source(enum drbd_repl_state repl_state)
 {
 	return repl_state == L_SYNC_SOURCE || repl_state == L_PAUSED_SYNC_S;
+}
+
+/* Neither of two WFBitMapT sends the first bitmap, and two sync sources
+ * resync nothing; only a new handshake resolves either.
+ */
+static inline bool repl_states_conflict(enum drbd_repl_state a, enum drbd_repl_state b)
+{
+	return (a == L_WF_BITMAP_T && b == L_WF_BITMAP_T) ||
+		(repl_is_sync_source(a) && repl_is_sync_source(b));
 }
 
 static inline bool repl_is_sync(enum drbd_repl_state repl_state)

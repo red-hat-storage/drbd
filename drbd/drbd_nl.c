@@ -1505,6 +1505,38 @@ void drbd_set_my_capacity(struct drbd_device *device, sector_t size)
 		ppsize(ppb, size>>1), (unsigned long long)size>>1);
 }
 
+/* The old meta data area became data area, and no resync covers it. Zero it, so
+ * that all peers hold the same bytes there; failing that, mark it out of sync.
+ */
+static void drbd_zero_old_md_area(struct drbd_device *device, sector_t start, sector_t end)
+{
+	const int my_node_id = device->resource->res_opts.node_id;
+	struct drbd_md *md = &device->ldev->md;
+	struct drbd_bitmap *bm = device->bitmap;
+	int node_id, bitmap_index, err;
+
+	if (can_do_reliable_discards(device))
+		err = drbd_issue_discard_or_zero_out(device, start, end - start, EE_TRIM);
+	else
+		err = blkdev_issue_zeroout(device->ldev->backing_bdev, start, end - start,
+					   GFP_NOIO, 0);
+	if (!err)
+		return;
+
+	drbd_err(device, "Failed to zero the old meta data area at sector %llu (%llu sectors), marking it out of sync\n",
+		 (unsigned long long)start, (unsigned long long)(end - start));
+	for (node_id = 0; node_id < DRBD_NODE_ID_MAX; node_id++) {
+		if (node_id == my_node_id)
+			continue;
+		bitmap_index = md->peers[node_id].bitmap_index;
+		if (bitmap_index == -1)
+			continue;
+		_drbd_bm_set_many_bits(device, bitmap_index,
+				       bm_sect_to_bit(bm, start), bm_sect_to_bit(bm, end - 1));
+	}
+	drbd_bm_write(device, NULL);
+}
+
 /*
  * drbd_determine_dev_size() -  Sets the right device size obeying all constraints
  * @device:	DRBD device.
@@ -1696,6 +1728,11 @@ drbd_determine_dev_size(struct drbd_device *device, sector_t peer_current_size,
 				prev_peer_full_sync |= 1 << i;
 		}
 		drbd_md_write(device, buffer);
+		/* The writes below may overwrite the old meta data area. The new
+		 * superblock must be stable first, also with md-flushes disabled.
+		 */
+		if (md_moved && drbd_md_flush_backing_dev(device))
+			drbd_handle_io_error(device, DRBD_META_IO_ERROR);
 
 		drbd_al_initialize(device, buffer);
 
@@ -1727,6 +1764,20 @@ drbd_determine_dev_size(struct drbd_device *device, sector_t peer_current_size,
 				clear_bit(__MDF_PEER_FULL_SYNC, &md->peers[i].flags);
 		}
 		drbd_md_write(device, buffer);
+
+		/* Only after the new meta data is on disk: until then, the old
+		 * area is the only copy.
+		 */
+		if (md_moved && (flags & DDSF_NO_RESYNC) &&
+		    (md->meta_dev_idx == DRBD_MD_INDEX_INTERNAL ||
+		     md->meta_dev_idx == DRBD_MD_INDEX_FLEX_INT)) {
+			sector_t start = max_t(sector_t, prev.md_offset + prev.bm_offset,
+					       prev_size);
+			sector_t end = min_t(sector_t, prev.md_offset + (4096 >> 9), size);
+
+			if (start < end)
+				drbd_zero_old_md_area(device, start, end);
+		}
 
 		if (rs)
 			drbd_info(device, "Changed AL layout to al-stripes = %d, al-stripe-size-kB = %d\n",
@@ -2435,6 +2486,17 @@ void drbd_update_mdf_al_disabled(struct drbd_device *device, enum which_state wh
 	put_ldev(device);
 }
 
+static void send_sync_param_record_verify_alg(struct drbd_peer_device *peer_device)
+{
+	struct drbd_resource *resource = peer_device->device->resource;
+
+	if (drbd_send_sync_param(peer_device))
+		return;
+	mutex_lock(&resource->conf_update);
+	drbd_record_peer_verify_alg(peer_device);
+	mutex_unlock(&resource->conf_update);
+}
+
 int drbd_adm_disk_opts(struct drbd_adm_ctx *adm_ctx)
 {
 	enum drbd_ret_code retcode = NO_ERROR;
@@ -2568,7 +2630,7 @@ int drbd_adm_disk_opts(struct drbd_adm_ctx *adm_ctx)
 
 	for_each_peer_device(peer_device, device) {
 		if (peer_device->repl_state[NOW] >= L_ESTABLISHED)
-			drbd_send_sync_param(peer_device);
+			send_sync_param_record_verify_alg(peer_device);
 	}
 
 	kvfree_rcu_mightsleep(old_disk_conf);
@@ -3289,7 +3351,7 @@ int drbd_md_decode(struct drbd_adm_ctx *adm_ctx,
 			goto err;
 		}
 		set_bit(LEGACY_84_MD, &device->flags);
-		drbd_md_decode_84(buffer, &bdev->md);
+		drbd_md_decode_84(buffer, &bdev->md, my_node_id);
 		if (bdev->md.bm_block_size != BM_BLOCK_SIZE_4k) {
 			drbd_err_and_skb_info(adm_ctx,
 				"unexpected bm_bytes_per_bit: %u (expected %u)\n",
@@ -3844,6 +3906,18 @@ int drbd_adm_attach(struct drbd_adm_ctx *adm_ctx)
 		    !drbd_md_test_peer_flag(peer_device, __MDF_PEER_CONNECTED))
 			set_bit(USE_DEGR_WFC_T, peer_device->flags);
 	}
+	/*
+	 * 8.4 userspace attaches before it connects, so there is no peer
+	 * device yet. Remember it for adm_new_connection(), as 8.4 kept it
+	 * on the device until the handshake.
+	 */
+	assign_bit(DEGR_WFC_T_84, &device->flags,
+		   test_bit(LEGACY_84_MD, &device->flags) &&
+		   list_empty(&device->peer_devices) &&
+		   resource->role[NOW] != R_PRIMARY &&
+		   drbd_md_test_flag(device->ldev, MDF_PRIMARY_IND) &&
+		   !test_bit(__MDF_PEER_CONNECTED,
+			     &drbd_md_peer_84(&device->ldev->md)->flags));
 
 	/* Load on-disk tracking bits before peers' advertised sizes can
 	 * influence the computed device size.
@@ -4301,38 +4375,30 @@ struct crypto {
 	struct crypto_shash *integrity_tfm;
 };
 
-static bool needs_key(struct crypto_shash *h)
-{
-	return h && (crypto_shash_get_flags(h) & CRYPTO_TFM_NEED_KEY);
-}
-
 /**
- * alloc_shash() - Allocate a keyed or unkeyed shash algorithm
+ * alloc_digest() - Allocate an unkeyed hash from the configuration
+ * @connection: Connection the hash is for
  * @tfm: Destination crypto_shash
- * @tfm_name: Which algorithm to use
- * @type: The functionality that the hash is used for
- * @must_unkeyed: If set, a check is included which ensures that the algorithm
- *           does not require a key
+ * @name: Which algorithm to use
+ * @option: The configuration option the algorithm is set with
  * @ctx: for sending detailed error description to user-space
  */
 static int
-alloc_shash(struct crypto_shash **tfm, char *tfm_name, const char *type, bool must_unkeyed,
-	    struct drbd_adm_ctx *ctx)
+alloc_digest(struct drbd_connection *connection, struct crypto_shash **tfm,
+	     const char *name, const char *option, struct drbd_adm_ctx *ctx)
 {
-	if (!tfm_name[0])
+	if (!name[0])
 		return 0;
 
-	*tfm = crypto_alloc_shash(tfm_name, 0, 0);
+	*tfm = drbd_alloc_digest(connection, name, option, false);
 	if (IS_ERR(*tfm)) {
-		drbd_adm_msg(ctx, "failed to allocate %s for %s\n", tfm_name, type);
+		if (PTR_ERR(*tfm) == -ENOKEY)
+			drbd_adm_msg(ctx,
+				     "may not use %s for %s. It requires an unkeyed algorithm\n",
+				     name, option);
+		else
+			drbd_adm_msg(ctx, "failed to allocate %s for %s\n", name, option);
 		*tfm = NULL;
-		return -EINVAL;
-	}
-
-	if (must_unkeyed && needs_key(*tfm)) {
-		drbd_adm_msg(ctx,
-			     "may not use %s for %s. It requires an unkeyed algorithm\n",
-			     tfm_name, type);
 		return -EINVAL;
 	}
 
@@ -4340,24 +4406,25 @@ alloc_shash(struct crypto_shash **tfm, char *tfm_name, const char *type, bool mu
 }
 
 static enum drbd_ret_code
-alloc_crypto(struct crypto *crypto, struct drbd_net_conf *new_net_conf, struct drbd_adm_ctx *ctx)
+alloc_crypto(struct drbd_connection *connection, struct crypto *crypto,
+	     struct drbd_net_conf *new_net_conf, struct drbd_adm_ctx *ctx)
 {
 	char hmac_name[CRYPTO_MAX_ALG_NAME];
 	int digest_size = 0;
 	int err;
 
-	err = alloc_shash(&crypto->csums_tfm, new_net_conf->csums_alg,
-			  "csums", true, ctx);
+	err = alloc_digest(connection, &crypto->csums_tfm, new_net_conf->csums_alg,
+			   "csums-alg", ctx);
 	if (err)
 		return ERR_CSUMS_ALG;
 
-	err = alloc_shash(&crypto->verify_tfm, new_net_conf->verify_alg,
-			  "verify", true, ctx);
+	err = alloc_digest(connection, &crypto->verify_tfm, new_net_conf->verify_alg,
+			   "verify-alg", ctx);
 	if (err)
 		return ERR_VERIFY_ALG;
 
-	err = alloc_shash(&crypto->integrity_tfm, new_net_conf->integrity_alg,
-			  "integrity", true, ctx);
+	err = alloc_digest(connection, &crypto->integrity_tfm, new_net_conf->integrity_alg,
+			   "data-integrity-alg", ctx);
 	if (err)
 		return ERR_INTEGRITY_ALG;
 
@@ -4377,10 +4444,12 @@ alloc_crypto(struct crypto *crypto, struct drbd_net_conf *new_net_conf, struct d
 		snprintf(hmac_name, CRYPTO_MAX_ALG_NAME, "hmac(%s)",
 			 new_net_conf->cram_hmac_alg);
 
-		err = alloc_shash(&crypto->cram_hmac_tfm, hmac_name,
-				  "hmac", false, ctx);
-		if (err)
+		crypto->cram_hmac_tfm = crypto_alloc_shash(hmac_name, 0, 0);
+		if (IS_ERR(crypto->cram_hmac_tfm)) {
+			drbd_adm_msg(ctx, "failed to allocate %s for %s\n", hmac_name, "hmac");
+			crypto->cram_hmac_tfm = NULL;
 			return ERR_AUTH_ALG;
+		}
 	}
 
 	return NO_ERROR;
@@ -4437,7 +4506,7 @@ int drbd_adm_net_opts(struct drbd_adm_ctx *adm_ctx)
 
 	/* The transport_name is immutable taking precedence over drbd_set_net_conf_defaults() */
 	memcpy(new_net_conf->transport_name, old_net_conf->transport_name,
-	       old_net_conf->transport_name_len);
+	       sizeof(new_net_conf->transport_name));
 	new_net_conf->transport_name_len = old_net_conf->transport_name_len;
 	new_net_conf->load_balance_paths = old_net_conf->load_balance_paths;
 
@@ -4473,7 +4542,7 @@ int drbd_adm_net_opts(struct drbd_adm_ctx *adm_ctx)
 		goto fail;
 	}
 
-	retcode = alloc_crypto(&crypto, new_net_conf, adm_ctx);
+	retcode = alloc_crypto(connection, &crypto, new_net_conf, adm_ctx);
 	if (retcode != NO_ERROR)
 		goto fail;
 
@@ -4522,7 +4591,7 @@ int drbd_adm_net_opts(struct drbd_adm_ctx *adm_ctx)
 		int vnr;
 
 		idr_for_each_entry(&connection->peer_devices, peer_device, vnr)
-			drbd_send_sync_param(peer_device);
+			send_sync_param_record_verify_alg(peer_device);
 	}
 
 	goto out;
@@ -4936,7 +5005,7 @@ static int adm_new_connection(struct drbd_adm_ctx *adm_ctx)
 	if (retcode != NO_ERROR)
 		goto unlock_fail_free_connection;
 
-	retcode = alloc_crypto(&crypto, new_net_conf, adm_ctx);
+	retcode = alloc_crypto(connection, &crypto, new_net_conf, adm_ctx);
 	if (retcode != NO_ERROR)
 		goto unlock_fail_free_connection;
 
@@ -4955,10 +5024,21 @@ static int adm_new_connection(struct drbd_adm_ctx *adm_ctx)
 			goto unlock_fail_free_connection;
 
 		if (get_ldev(device)) {
+			/*
+			 * Until the first connect of an 8.4 resource has set
+			 * the node ids, the 8.4 peer slot is not yet
+			 * md.peers[peer_node_id].
+			 */
 			struct drbd_peer_md *peer_md =
+				test_bit(LEGACY_84_MD, &device->flags) &&
+				adm_ctx->resource->res_opts.node_id == -1 ?
+				drbd_md_peer_84(&device->ldev->md) :
 				&device->ldev->md.peers[adm_ctx->peer_node_id];
+
 			if (test_bit(__MDF_PEER_OUTDATED, &peer_md->flags))
 				peer_device->disk_state[NOW] = D_OUTDATED;
+			if (test_bit(DEGR_WFC_T_84, &device->flags))
+				set_bit(USE_DEGR_WFC_T, peer_device->flags);
 			put_ldev(device);
 		}
 	}
@@ -6958,8 +7038,6 @@ int drbd_adm_outdate(struct drbd_adm_ctx *adm_ctx)
 	return 0;
 }
 
-static void resource_to_info(struct drbd_resource_info *, struct drbd_resource *);
-
 void resource_to_statistics(struct drbd_resource_statistics *s, struct drbd_resource *resource)
 {
 	s->res_stat_write_ordering = resource->write_ordering;
@@ -7847,8 +7925,7 @@ static enum drbd_ret_code drbd_check_resource_name(struct drbd_adm_ctx *const ad
 	return ret_code;
 }
 
-static void resource_to_info(struct drbd_resource_info *info,
-			     struct drbd_resource *resource)
+void resource_to_info(struct drbd_resource_info *info, struct drbd_resource *resource)
 {
 	info->res_role = resource->role[NOW];
 	info->res_susp = resource->susp_user[NOW];
@@ -7928,6 +8005,17 @@ int drbd_adm_new_resource(struct drbd_adm_ctx *adm_ctx)
 	if (res_opts.explicit_drbd8_compat)
 		res_opts.drbd8_compat_mode = true;
 
+	/*
+	 * In compat mode, node_id may also be -1: the node ids are then set
+	 * up from the peer node id of the first path (adm_add_path()).
+	 */
+	if (res_opts.node_id >= DRBD_NODE_ID_MAX &&
+	    !(res_opts.drbd8_compat_mode && res_opts.node_id == -1)) {
+		pr_err("drbd: invalid node id (%u)\n", res_opts.node_id);
+		retcode = ERR_INVALID_REQUEST;
+		goto out;
+	}
+
 	if (res_opts.drbd8_compat_mode) {
 #ifdef CONFIG_DRBD_COMPAT_84
 		pr_info("drbd: running in DRBD 8 compatibility mode.\n");
@@ -7942,10 +8030,6 @@ int drbd_adm_new_resource(struct drbd_adm_ctx *adm_ctx)
 		drbd_adm_msg(adm_ctx, "%s", "CONFIG_DRBD_COMPAT_84 not enabled");
 		goto out;
 #endif
-	} else if (res_opts.node_id >= DRBD_NODE_ID_MAX) {
-		pr_err("drbd: invalid node id (%d)\n", res_opts.node_id);
-		retcode = ERR_INVALID_REQUEST;
-		goto out;
 	}
 
 	if (!try_module_get(THIS_MODULE)) {

@@ -485,6 +485,25 @@ static void compat84_resolve_peer_node_id(struct drbd_adm_ctx *adm_ctx)
 }
 
 /*
+ * The minor does not exist, or its resource has no connection yet. Only
+ * then do the peer-device commands fall back to the minor; a request that
+ * names a connected resource in some other way keeps failing as before.
+ */
+static bool compat84_minor_unconnected(struct drbd_adm_ctx *adm_ctx)
+{
+	struct drbd_device *device;
+	bool unconnected;
+
+	rcu_read_lock();
+	device = minor_to_device(adm_ctx->minor);
+	unconnected = !device ||
+		!list_first_or_null_rcu(&device->resource->connections,
+					struct drbd_connection, connections);
+	rcu_read_unlock();
+	return unconnected;
+}
+
+/*
  * Every resource this dialect creates is in DRBD 8.4 compatibility mode.
  * A native DRBD 9 resource (from the drbd2 family) is not one 8.4
  * userland can drive, whether it is named by resource or by minor.
@@ -616,6 +635,16 @@ int drbd_pre_doit(const struct genl_split_ops *ops, struct sk_buff *skb,
 	 */
 	if (flags & (DRBD_ADM_NEED_CONNECTION | DRBD_ADM_NEED_PEER_DEVICE))
 		compat84_resolve_peer_node_id(adm_ctx);
+	/*
+	 * The peer-device commands address a minor, and 8.4 had a
+	 * connection object from new-minor on. Before the first connect
+	 * there is none: resolve the minor only, so that an unknown minor
+	 * gets ERR_MINOR_INVALID, and let the handler answer without a peer
+	 * device.
+	 */
+	if ((flags & DRBD_ADM_NEED_PEER_DEVICE) && !adm_ctx->resource &&
+	    compat84_minor_unconnected(adm_ctx))
+		flags = DRBD_ADM_NEED_MINOR;
 
 	if (drbd_adm_ctx_resolve(adm_ctx, flags) != NO_ERROR ||
 	    compat84_reject_native(adm_ctx)) {
@@ -692,6 +721,265 @@ static bool compat84_has_set(struct drbd_adm_ctx *ctx, enum drbd_nl_attr_set set
 	return compat84_req(ctx)->info->attrs[tla[set]] != NULL;
 }
 
+/* Separate from compat84_overlay() so their large v1 structs do not share one frame. */
+static noinline_for_stack int
+compat84_overlay_disk_conf(struct drbd_adm_ctx *ctx, struct drbd_disk_conf *d)
+{
+	struct compat84_req *req = compat84_req(ctx);
+	struct genl_info *info = req->info;
+	struct disk_conf c = {
+		.meta_dev_idx			= d->meta_dev_idx,
+		.disk_size			= d->disk_size,
+		.on_io_error			= d->on_io_error,
+		.resync_after			= d->resync_after,
+		.al_extents			= d->al_extents,
+		.disk_barrier			= d->disk_barrier,
+		.disk_flushes			= d->disk_flushes,
+		.disk_drain			= d->disk_drain,
+		.md_flushes			= d->md_flushes,
+		.disk_timeout			= d->disk_timeout,
+		.read_balancing			= d->read_balancing,
+		.al_updates			= d->al_updates,
+		.discard_zeroes_if_aligned	= d->discard_zeroes_if_aligned,
+		.rs_discard_granularity		= d->rs_discard_granularity,
+		.disable_write_same		= d->disable_write_same,
+	};
+	struct nlattr **ntb;
+	int err, ntb_err;
+
+	memcpy(c.backing_dev, d->backing_dev, sizeof(c.backing_dev));
+	c.backing_dev_len = d->backing_dev_len;
+	memcpy(c.meta_dev, d->meta_dev, sizeof(c.meta_dev));
+	c.meta_dev_len = d->meta_dev_len;
+
+	err = disk_conf_from_attrs(&c, info);
+	/*
+	 * The vendored v1 policies admit a string as long as its buffer, which
+	 * the genl_magic policies of DRBD 8.4 rejected; reject it here, before
+	 * the truncated string and its bogus length reach dst.
+	 */
+	if (drbd_nl_str_truncated(c.backing_dev_len, sizeof(c.backing_dev)) ||
+	    drbd_nl_str_truncated(c.meta_dev_len, sizeof(c.meta_dev)))
+		return -E2BIG;
+
+	/*
+	 * Copy back and stash before returning err: -ENOMSG from a
+	 * plain disk-options call (see above) must not discard the
+	 * fields it did send. Any other error leaves c at its
+	 * pre-seeded values, so copying back is a no-op.
+	 */
+	memcpy(d->backing_dev, c.backing_dev, sizeof(d->backing_dev));
+	d->backing_dev_len = c.backing_dev_len;
+	memcpy(d->meta_dev, c.meta_dev, sizeof(d->meta_dev));
+	d->meta_dev_len = c.meta_dev_len;
+	d->meta_dev_idx = c.meta_dev_idx;
+	d->disk_size = c.disk_size;
+	d->on_io_error = c.on_io_error;
+	d->resync_after = c.resync_after;
+	d->al_extents = c.al_extents;
+	d->disk_barrier = c.disk_barrier;
+	d->disk_flushes = c.disk_flushes;
+	d->disk_drain = c.disk_drain;
+	d->md_flushes = c.md_flushes;
+	d->disk_timeout = c.disk_timeout;
+	d->read_balancing = c.read_balancing;
+	d->al_updates = c.al_updates;
+	d->discard_zeroes_if_aligned = c.discard_zeroes_if_aligned;
+	d->rs_discard_granularity = c.rs_discard_granularity;
+	d->disable_write_same = c.disable_write_same;
+	/* max_bio_bvecs: no DRBD 9 equivalent, dropped. */
+
+	/*
+	 * The resync-tuning fields belong to struct drbd_peer_device_conf,
+	 * fencing to net_conf.fencing_policy; neither is reachable
+	 * through this dst. Re-parse the nested table for per-field
+	 * presence and stash them for the attach/disk-options
+	 * handlers.
+	 */
+	ntb_err = disk_conf_ntb_from_attrs(&ntb, info);
+	if ((!ntb_err || ntb_err == -ENOMSG) && ntb) {
+		req->peer_device_conf_84.resync_rate = c.resync_rate;
+		req->peer_device_conf_84.has_resync_rate =
+			ntb[DRBD_A_DISK_CONF_RESYNC_RATE] != NULL;
+		req->peer_device_conf_84.c_plan_ahead = c.c_plan_ahead;
+		req->peer_device_conf_84.has_c_plan_ahead =
+			ntb[DRBD_A_DISK_CONF_C_PLAN_AHEAD] != NULL;
+		req->peer_device_conf_84.c_delay_target = c.c_delay_target;
+		req->peer_device_conf_84.has_c_delay_target =
+			ntb[DRBD_A_DISK_CONF_C_DELAY_TARGET] != NULL;
+		req->peer_device_conf_84.c_fill_target = c.c_fill_target;
+		req->peer_device_conf_84.has_c_fill_target =
+			ntb[DRBD_A_DISK_CONF_C_FILL_TARGET] != NULL;
+		req->peer_device_conf_84.c_max_rate = c.c_max_rate;
+		req->peer_device_conf_84.has_c_max_rate =
+			ntb[DRBD_A_DISK_CONF_C_MAX_RATE] != NULL;
+		req->peer_device_conf_84.c_min_rate = c.c_min_rate;
+		req->peer_device_conf_84.has_c_min_rate =
+			ntb[DRBD_A_DISK_CONF_C_MIN_RATE] != NULL;
+
+		req->fencing_policy_84 = c.fencing;
+		req->has_fencing_policy_84 =
+			ntb[DRBD_A_DISK_CONF_FENCING] != NULL;
+	}
+	kfree(ntb);
+
+	return err;
+}
+
+static noinline_for_stack int
+compat84_overlay_net_conf(struct drbd_adm_ctx *ctx, struct drbd_net_conf *d)
+{
+	struct compat84_req *req = compat84_req(ctx);
+	struct genl_info *info = req->info;
+	struct net_conf c = {
+		.wire_protocol			= d->wire_protocol,
+		.connect_int			= d->connect_int,
+		.timeout			= d->timeout,
+		.ping_int			= d->ping_int,
+		.ping_timeo			= d->ping_timeo,
+		.sndbuf_size			= d->sndbuf_size,
+		.rcvbuf_size			= d->rcvbuf_size,
+		.ko_count			= d->ko_count,
+		.max_buffers			= d->max_buffers,
+		.max_epoch_size			= d->max_epoch_size,
+		.after_sb_0p			= d->after_sb_0p,
+		.after_sb_1p			= d->after_sb_1p,
+		.after_sb_2p			= d->after_sb_2p,
+		.rr_conflict			= d->rr_conflict,
+		.on_congestion			= d->on_congestion,
+		.cong_fill			= d->cong_fill,
+		.cong_extents			= d->cong_extents,
+		.two_primaries			= d->two_primaries,
+		.tcp_cork			= d->tcp_cork,
+		.always_asbp			= d->always_asbp,
+		.use_rle			= d->use_rle,
+		.csums_after_crash_only		= d->csums_after_crash_only,
+		.sock_check_timeo		= d->sock_check_timeo,
+	};
+	struct nlattr **ntb;
+	int err, ntb_err;
+
+	memcpy(c.shared_secret, d->shared_secret, sizeof(c.shared_secret));
+	c.shared_secret_len = d->shared_secret_len;
+	memcpy(c.cram_hmac_alg, d->cram_hmac_alg, sizeof(c.cram_hmac_alg));
+	c.cram_hmac_alg_len = d->cram_hmac_alg_len;
+	memcpy(c.integrity_alg, d->integrity_alg, sizeof(c.integrity_alg));
+	c.integrity_alg_len = d->integrity_alg_len;
+	memcpy(c.verify_alg, d->verify_alg, sizeof(c.verify_alg));
+	c.verify_alg_len = d->verify_alg_len;
+	memcpy(c.csums_alg, d->csums_alg, sizeof(c.csums_alg));
+	c.csums_alg_len = d->csums_alg_len;
+
+	err = net_conf_from_attrs(&c, info);
+	if (drbd_nl_str_truncated(c.shared_secret_len, sizeof(c.shared_secret)) ||
+	    drbd_nl_str_truncated(c.cram_hmac_alg_len, sizeof(c.cram_hmac_alg)) ||
+	    drbd_nl_str_truncated(c.integrity_alg_len, sizeof(c.integrity_alg)) ||
+	    drbd_nl_str_truncated(c.verify_alg_len, sizeof(c.verify_alg)) ||
+	    drbd_nl_str_truncated(c.csums_alg_len, sizeof(c.csums_alg)))
+		return -E2BIG;
+
+	/* Copy back and stash before returning err, as for DISK_CONF. */
+	memcpy(d->shared_secret, c.shared_secret, sizeof(d->shared_secret));
+	d->shared_secret_len = c.shared_secret_len;
+	memcpy(d->cram_hmac_alg, c.cram_hmac_alg, sizeof(d->cram_hmac_alg));
+	d->cram_hmac_alg_len = c.cram_hmac_alg_len;
+	memcpy(d->integrity_alg, c.integrity_alg, sizeof(d->integrity_alg));
+	d->integrity_alg_len = c.integrity_alg_len;
+	memcpy(d->verify_alg, c.verify_alg, sizeof(d->verify_alg));
+	d->verify_alg_len = c.verify_alg_len;
+	memcpy(d->csums_alg, c.csums_alg, sizeof(d->csums_alg));
+	d->csums_alg_len = c.csums_alg_len;
+	d->wire_protocol = c.wire_protocol;
+	d->connect_int = c.connect_int;
+	d->timeout = c.timeout;
+	d->ping_int = c.ping_int;
+	d->ping_timeo = c.ping_timeo;
+	d->sndbuf_size = c.sndbuf_size;
+	d->rcvbuf_size = c.rcvbuf_size;
+	d->ko_count = c.ko_count;
+	d->max_buffers = c.max_buffers;
+	d->max_epoch_size = c.max_epoch_size;
+	d->after_sb_0p = c.after_sb_0p;
+	d->after_sb_1p = c.after_sb_1p;
+	d->after_sb_2p = c.after_sb_2p;
+	d->rr_conflict = c.rr_conflict;
+	d->on_congestion = c.on_congestion;
+	d->cong_fill = c.cong_fill;
+	d->cong_extents = c.cong_extents;
+	d->two_primaries = c.two_primaries;
+	d->tcp_cork = c.tcp_cork;
+	d->always_asbp = c.always_asbp;
+	d->use_rle = c.use_rle;
+	d->csums_after_crash_only = c.csums_after_crash_only;
+	d->sock_check_timeo = c.sock_check_timeo;
+
+	/*
+	 * fencing is a disk option in 8.4, so "net-options
+	 * --set-defaults" must not reset it: keep the live value.
+	 * drbd_adm_net_opts() holds conf_update.
+	 */
+	if (ctx->set_defaults && ctx->connection) {
+		struct drbd_net_conf *old;
+
+		rcu_read_lock();
+		old = rcu_dereference(ctx->connection->transport.net_conf);
+		if (old)
+			d->fencing_policy = old->fencing_policy;
+		rcu_read_unlock();
+	}
+
+	/*
+	 * unplug_watermark is dropped: no DRBD 9 code reads it, and
+	 * net_conf is connection-scoped while disk_conf, its DRBD 9
+	 * home, is per device. discard_my_data/tentative belong to
+	 * struct drbd_connect_parms; stash them for the connect handler.
+	 */
+	ntb_err = net_conf_ntb_from_attrs(&ntb, info);
+	if ((!ntb_err || ntb_err == -ENOMSG) && ntb) {
+		req->connect_parms_84.discard_my_data = c.discard_my_data;
+		req->connect_parms_84.has_discard_my_data =
+			ntb[DRBD_A_NET_CONF_DISCARD_MY_DATA] != NULL;
+		req->connect_parms_84.tentative = c.tentative;
+		req->connect_parms_84.has_tentative =
+			ntb[DRBD_A_NET_CONF_TENTATIVE] != NULL;
+	}
+	kfree(ntb);
+
+	/*
+	 * fencing lives in the v1 disk_conf on the wire but in
+	 * drbd_net_conf.fencing_policy on DRBD 9. The attach/disk-options
+	 * handler stashed it while parsing disk_conf and re-enters
+	 * this overlay for NET_CONF once it has the connection. A
+	 * real NET_CONF request never has this flag set.
+	 */
+	if (req->has_fencing_policy_84)
+		d->fencing_policy = req->fencing_policy_84;
+
+	/*
+	 * DRBD 9 requires a connection name; v1 has no such concept.
+	 * Default it only for a freshly created connection (name_len
+	 * == 0), matching the name drbd9 drbdsetup's own compat84 shim
+	 * passes (--_name=remote).
+	 */
+	if (!d->name_len) {
+		static const char v1_conn_name[] = "remote";
+
+		strscpy(d->name, v1_conn_name, sizeof(d->name));
+		d->name_len = strlen(v1_conn_name);
+	}
+
+	/*
+	 * The v1 net_conf has no required attribute, so -ENOMSG only
+	 * means that the whole DRBD_NLA_NET_CONF nest is absent. 8.4
+	 * drbdsetup sends no nest when no net option is configured, and
+	 * the 8.4 driver accepted that: no options means the defaults.
+	 */
+	if (err == -ENOMSG)
+		err = 0;
+
+	return err;
+}
+
 /*
  * The generated *_from_attrs() parsers fill the vendored v1 wire
  * structs (struct disk_conf, struct net_conf, ...), whose field sets
@@ -719,233 +1007,10 @@ static int compat84_overlay(struct drbd_adm_ctx *ctx, enum drbd_nl_attr_set set,
 	struct compat84_req *req = compat84_req(ctx);
 
 	switch (set) {
-	case DRBD_NL_SET_DISK_CONF: {
-		struct drbd_disk_conf *d = dst;
-		struct disk_conf c = {
-			.meta_dev_idx			= d->meta_dev_idx,
-			.disk_size			= d->disk_size,
-			.on_io_error			= d->on_io_error,
-			.resync_after			= d->resync_after,
-			.al_extents			= d->al_extents,
-			.disk_barrier			= d->disk_barrier,
-			.disk_flushes			= d->disk_flushes,
-			.disk_drain			= d->disk_drain,
-			.md_flushes			= d->md_flushes,
-			.disk_timeout			= d->disk_timeout,
-			.read_balancing			= d->read_balancing,
-			.al_updates			= d->al_updates,
-			.discard_zeroes_if_aligned	= d->discard_zeroes_if_aligned,
-			.rs_discard_granularity		= d->rs_discard_granularity,
-			.disable_write_same		= d->disable_write_same,
-		};
-		struct nlattr **ntb;
-		int err, ntb_err;
-
-		memcpy(c.backing_dev, d->backing_dev, sizeof(c.backing_dev));
-		c.backing_dev_len = d->backing_dev_len;
-		memcpy(c.meta_dev, d->meta_dev, sizeof(c.meta_dev));
-		c.meta_dev_len = d->meta_dev_len;
-
-		err = disk_conf_from_attrs(&c, info);
-
-		/*
-		 * Copy back and stash before returning err: -ENOMSG from a
-		 * plain disk-options call (see above) must not discard the
-		 * fields it did send. Any other error leaves c at its
-		 * pre-seeded values, so copying back is a no-op.
-		 */
-		memcpy(d->backing_dev, c.backing_dev, sizeof(d->backing_dev));
-		d->backing_dev_len = c.backing_dev_len;
-		memcpy(d->meta_dev, c.meta_dev, sizeof(d->meta_dev));
-		d->meta_dev_len = c.meta_dev_len;
-		d->meta_dev_idx = c.meta_dev_idx;
-		d->disk_size = c.disk_size;
-		d->on_io_error = c.on_io_error;
-		d->resync_after = c.resync_after;
-		d->al_extents = c.al_extents;
-		d->disk_barrier = c.disk_barrier;
-		d->disk_flushes = c.disk_flushes;
-		d->disk_drain = c.disk_drain;
-		d->md_flushes = c.md_flushes;
-		d->disk_timeout = c.disk_timeout;
-		d->read_balancing = c.read_balancing;
-		d->al_updates = c.al_updates;
-		d->discard_zeroes_if_aligned = c.discard_zeroes_if_aligned;
-		d->rs_discard_granularity = c.rs_discard_granularity;
-		d->disable_write_same = c.disable_write_same;
-		/* max_bio_bvecs: no DRBD 9 equivalent, dropped. */
-
-		/*
-		 * The resync-tuning fields belong to struct drbd_peer_device_conf,
-		 * fencing to net_conf.fencing_policy; neither is reachable
-		 * through this dst. Re-parse the nested table for per-field
-		 * presence and stash them for the attach/disk-options
-		 * handlers.
-		 */
-		ntb_err = disk_conf_ntb_from_attrs(&ntb, info);
-		if ((!ntb_err || ntb_err == -ENOMSG) && ntb) {
-			req->peer_device_conf_84.resync_rate = c.resync_rate;
-			req->peer_device_conf_84.has_resync_rate =
-				ntb[DRBD_A_DISK_CONF_RESYNC_RATE] != NULL;
-			req->peer_device_conf_84.c_plan_ahead = c.c_plan_ahead;
-			req->peer_device_conf_84.has_c_plan_ahead =
-				ntb[DRBD_A_DISK_CONF_C_PLAN_AHEAD] != NULL;
-			req->peer_device_conf_84.c_delay_target = c.c_delay_target;
-			req->peer_device_conf_84.has_c_delay_target =
-				ntb[DRBD_A_DISK_CONF_C_DELAY_TARGET] != NULL;
-			req->peer_device_conf_84.c_fill_target = c.c_fill_target;
-			req->peer_device_conf_84.has_c_fill_target =
-				ntb[DRBD_A_DISK_CONF_C_FILL_TARGET] != NULL;
-			req->peer_device_conf_84.c_max_rate = c.c_max_rate;
-			req->peer_device_conf_84.has_c_max_rate =
-				ntb[DRBD_A_DISK_CONF_C_MAX_RATE] != NULL;
-			req->peer_device_conf_84.c_min_rate = c.c_min_rate;
-			req->peer_device_conf_84.has_c_min_rate =
-				ntb[DRBD_A_DISK_CONF_C_MIN_RATE] != NULL;
-
-			req->fencing_policy_84 = c.fencing;
-			req->has_fencing_policy_84 =
-				ntb[DRBD_A_DISK_CONF_FENCING] != NULL;
-		}
-		kfree(ntb);
-
-		return err;
-	}
-	case DRBD_NL_SET_NET_CONF: {
-		struct drbd_net_conf *d = dst;
-		struct net_conf c = {
-			.wire_protocol			= d->wire_protocol,
-			.connect_int			= d->connect_int,
-			.timeout			= d->timeout,
-			.ping_int			= d->ping_int,
-			.ping_timeo			= d->ping_timeo,
-			.sndbuf_size			= d->sndbuf_size,
-			.rcvbuf_size			= d->rcvbuf_size,
-			.ko_count			= d->ko_count,
-			.max_buffers			= d->max_buffers,
-			.max_epoch_size			= d->max_epoch_size,
-			.after_sb_0p			= d->after_sb_0p,
-			.after_sb_1p			= d->after_sb_1p,
-			.after_sb_2p			= d->after_sb_2p,
-			.rr_conflict			= d->rr_conflict,
-			.on_congestion			= d->on_congestion,
-			.cong_fill			= d->cong_fill,
-			.cong_extents			= d->cong_extents,
-			.two_primaries			= d->two_primaries,
-			.tcp_cork			= d->tcp_cork,
-			.always_asbp			= d->always_asbp,
-			.use_rle			= d->use_rle,
-			.csums_after_crash_only		= d->csums_after_crash_only,
-			.sock_check_timeo		= d->sock_check_timeo,
-		};
-		struct nlattr **ntb;
-		int err, ntb_err;
-
-		memcpy(c.shared_secret, d->shared_secret, sizeof(c.shared_secret));
-		c.shared_secret_len = d->shared_secret_len;
-		memcpy(c.cram_hmac_alg, d->cram_hmac_alg, sizeof(c.cram_hmac_alg));
-		c.cram_hmac_alg_len = d->cram_hmac_alg_len;
-		memcpy(c.integrity_alg, d->integrity_alg, sizeof(c.integrity_alg));
-		c.integrity_alg_len = d->integrity_alg_len;
-		memcpy(c.verify_alg, d->verify_alg, sizeof(c.verify_alg));
-		c.verify_alg_len = d->verify_alg_len;
-		memcpy(c.csums_alg, d->csums_alg, sizeof(c.csums_alg));
-		c.csums_alg_len = d->csums_alg_len;
-
-		err = net_conf_from_attrs(&c, info);
-
-		/* Copy back and stash before returning err, as for DISK_CONF. */
-		memcpy(d->shared_secret, c.shared_secret, sizeof(d->shared_secret));
-		d->shared_secret_len = c.shared_secret_len;
-		memcpy(d->cram_hmac_alg, c.cram_hmac_alg, sizeof(d->cram_hmac_alg));
-		d->cram_hmac_alg_len = c.cram_hmac_alg_len;
-		memcpy(d->integrity_alg, c.integrity_alg, sizeof(d->integrity_alg));
-		d->integrity_alg_len = c.integrity_alg_len;
-		memcpy(d->verify_alg, c.verify_alg, sizeof(d->verify_alg));
-		d->verify_alg_len = c.verify_alg_len;
-		memcpy(d->csums_alg, c.csums_alg, sizeof(d->csums_alg));
-		d->csums_alg_len = c.csums_alg_len;
-		d->wire_protocol = c.wire_protocol;
-		d->connect_int = c.connect_int;
-		d->timeout = c.timeout;
-		d->ping_int = c.ping_int;
-		d->ping_timeo = c.ping_timeo;
-		d->sndbuf_size = c.sndbuf_size;
-		d->rcvbuf_size = c.rcvbuf_size;
-		d->ko_count = c.ko_count;
-		d->max_buffers = c.max_buffers;
-		d->max_epoch_size = c.max_epoch_size;
-		d->after_sb_0p = c.after_sb_0p;
-		d->after_sb_1p = c.after_sb_1p;
-		d->after_sb_2p = c.after_sb_2p;
-		d->rr_conflict = c.rr_conflict;
-		d->on_congestion = c.on_congestion;
-		d->cong_fill = c.cong_fill;
-		d->cong_extents = c.cong_extents;
-		d->two_primaries = c.two_primaries;
-		d->tcp_cork = c.tcp_cork;
-		d->always_asbp = c.always_asbp;
-		d->use_rle = c.use_rle;
-		d->csums_after_crash_only = c.csums_after_crash_only;
-		d->sock_check_timeo = c.sock_check_timeo;
-
-		/*
-		 * fencing is a disk option in 8.4, so "net-options
-		 * --set-defaults" must not reset it: keep the live value.
-		 * drbd_adm_net_opts() holds conf_update.
-		 */
-		if (ctx->set_defaults && ctx->connection) {
-			struct drbd_net_conf *old;
-
-			rcu_read_lock();
-			old = rcu_dereference(ctx->connection->transport.net_conf);
-			if (old)
-				d->fencing_policy = old->fencing_policy;
-			rcu_read_unlock();
-		}
-
-		/*
-		 * unplug_watermark is dropped: no DRBD 9 code reads it, and
-		 * net_conf is connection-scoped while disk_conf, its DRBD 9
-		 * home, is per device. discard_my_data/tentative belong to
-		 * struct drbd_connect_parms; stash them for the connect handler.
-		 */
-		ntb_err = net_conf_ntb_from_attrs(&ntb, info);
-		if ((!ntb_err || ntb_err == -ENOMSG) && ntb) {
-			req->connect_parms_84.discard_my_data = c.discard_my_data;
-			req->connect_parms_84.has_discard_my_data =
-				ntb[DRBD_A_NET_CONF_DISCARD_MY_DATA] != NULL;
-			req->connect_parms_84.tentative = c.tentative;
-			req->connect_parms_84.has_tentative =
-				ntb[DRBD_A_NET_CONF_TENTATIVE] != NULL;
-		}
-		kfree(ntb);
-
-		/*
-		 * fencing lives in the v1 disk_conf on the wire but in
-		 * drbd_net_conf.fencing_policy on DRBD 9. The attach/disk-options
-		 * handler stashed it while parsing disk_conf and re-enters
-		 * this overlay for NET_CONF once it has the connection. A
-		 * real NET_CONF request never has this flag set.
-		 */
-		if (req->has_fencing_policy_84)
-			d->fencing_policy = req->fencing_policy_84;
-
-		/*
-		 * DRBD 9 requires a connection name; v1 has no such concept.
-		 * Default it only for a freshly created connection (name_len
-		 * == 0), matching the name drbd9 drbdsetup's own compat84 shim
-		 * passes (--_name=remote).
-		 */
-		if (!d->name_len) {
-			static const char v1_conn_name[] = "remote";
-
-			strscpy(d->name, v1_conn_name, sizeof(d->name));
-			d->name_len = strlen(v1_conn_name);
-		}
-
-		return err;
-	}
+	case DRBD_NL_SET_DISK_CONF:
+		return compat84_overlay_disk_conf(ctx, dst);
+	case DRBD_NL_SET_NET_CONF:
+		return compat84_overlay_net_conf(ctx, dst);
 	case DRBD_NL_SET_RES_OPTS: {
 		struct drbd_res_opts *d = dst;
 		struct res_opts c = {
@@ -957,6 +1022,8 @@ static int compat84_overlay(struct drbd_adm_ctx *ctx, enum drbd_nl_attr_set set,
 		c.cpu_mask_len = d->cpu_mask_len;
 
 		err = res_opts_from_attrs(&c, info);
+		if (drbd_nl_str_truncated(c.cpu_mask_len, sizeof(c.cpu_mask)))
+			return -E2BIG;
 
 		/*
 		 * The other fourteen DRBD 9 res_opts fields have no v1
@@ -1194,6 +1261,30 @@ static int compat84_put_timeout_type(struct drbd_adm_ctx *ctx, enum drbd_timeout
  */
 
 /*
+ * 8.4 drops a connection's net_conf and addresses when it goes StandAlone,
+ * through disconnect or on its own (split brain, unrelated data, failed
+ * authentication, --tentative); see after_conn_state_ch() in the 8.4
+ * driver. DRBD 9 keeps the connection, its path and its net_conf. Report
+ * a StandAlone connection to 8.4 userspace without them: drbdadm-84 adjust
+ * then sees no net section and connects again, and drbd_nl_connect_doit()
+ * takes the connection over.
+ *
+ * The state is read without a lock and can change at any time. A message
+ * that carries both the addresses and the net_conf must decide once:
+ * drbdadm-84 adjust crashes on a net_conf without addresses.
+ */
+static bool compat84_conn_is_standalone(struct drbd_connection *connection)
+{
+	return READ_ONCE(connection->cstate[NOW]) == C_STANDALONE;
+}
+
+/* @connection, or NULL if 8.4 userspace must not see its configuration. */
+static struct drbd_connection *compat84_reported_connection(struct drbd_connection *connection)
+{
+	return connection && !compat84_conn_is_standalone(connection) ? connection : NULL;
+}
+
+/*
  * DRBD_NLA_CFG_CONTEXT for a dump row. v1's container carries
  * ctx_volume, ctx_resource_name, ctx_my_addr and ctx_peer_addr; no
  * ctx_peer_node_id or ctx_conn_name (8.4 has neither concept).
@@ -1202,7 +1293,8 @@ static int compat84_put_timeout_type(struct drbd_adm_ctx *ctx, enum drbd_timeout
  * wire level, but an 8.4-mode connection carries exactly one transport
  * path, and its address pair is what mainline's nla_put_drbd_cfg_context()
  * emits from the connection directly. The rcu_read_lock() is local
- * because not every caller holds one.
+ * because not every caller holds one. Callers pass the connection through
+ * compat84_reported_connection().
  */
 static int compat84_put_cfg_context(struct sk_buff *skb, struct drbd_resource *resource,
 				    struct drbd_connection *connection,
@@ -1548,13 +1640,14 @@ static int compat84_emit_connection(struct sk_buff *skb, struct netlink_callback
 		return 0;
 	}
 
+	connection = compat84_reported_connection(connection);
 	err = compat84_put_cfg_context(skb, resource, connection, NULL);
 	if (err)
 		return err;
 
 	/* v1 has no DRBD_NLA_PATH_PARMS container. */
 
-	if (net_conf) {
+	if (net_conf && connection) {
 		/* This dump carries no GENL_ADMIN_PERM. */
 		err = compat84_put_net_conf_masked(skb, net_conf, !capable(CAP_SYS_ADMIN));
 		if (err)
@@ -1607,7 +1700,8 @@ static int compat84_emit_peer_device(struct sk_buff *skb, struct netlink_callbac
 
 	dh->minor = minor;
 	err = compat84_put_cfg_context(skb, peer_device->device->resource,
-					peer_device->connection, peer_device->device);
+					compat84_reported_connection(peer_device->connection),
+					peer_device->device);
 	if (err)
 		return err;
 
@@ -1679,6 +1773,40 @@ static int compat84_put_notification_header(struct sk_buff *msg,
 	return drbd_notification_header_to_skb(msg, &nh);
 }
 
+static void compat84_fuse_resource_state(struct drbd_resource *resource,
+					 struct drbd_resource_info *info,
+					 enum drbd_notification_type type)
+{
+	/*
+	 * Fused SIB_STATE_CHANGE DRBD_EVENT, see compat84_event_get(): a
+	 * role/suspend change is resource-wide, but 8.4's wire word is per
+	 * device. Multicast path only; the initial-state replay appends to a
+	 * dump. !info means NOTIFY_DESTROY, which has no transition to report.
+	 */
+	if (info && (type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
+		struct drbd_device *device;
+		int vnr;
+
+		rcu_read_lock();
+		idr_for_each_entry(&resource->devices, device, vnr) {
+			union drbd_state prev, new;
+
+			compat84_event_get(device, &prev, &new);
+			prev.role = info->old_res_role;
+			new.role = info->res_role;
+			prev.susp = info->old_res_susp;
+			new.susp = info->res_susp || info->res_susp_quorum;
+			prev.susp_nod = info->old_res_susp_nod;
+			new.susp_nod = info->res_susp_nod;
+			prev.susp_fen = info->old_res_susp_fen;
+			new.susp_fen = info->res_susp_fen;
+			compat84_event_put(device, prev, new);
+		}
+		rcu_read_unlock();
+	}
+	compat84_event_flush(resource, type);
+}
+
 static int compat84_notify_resource_state(struct sk_buff *skb, unsigned int seq,
 					  struct drbd_resource *resource,
 					  struct drbd_resource_info *info,
@@ -1687,7 +1815,7 @@ static int compat84_notify_resource_state(struct sk_buff *skb, unsigned int seq,
 {
 	struct drbd_resource_statistics resource_statistics;
 	struct drbd_genlmsghdr *dh;
-	bool multicast = false;
+	const bool multicast = !skb;
 	int err;
 
 	/*
@@ -1702,7 +1830,6 @@ static int compat84_notify_resource_state(struct sk_buff *skb, unsigned int seq,
 		err = -ENOMEM;
 		if (!skb)
 			goto failed;
-		multicast = true;
 		seq = atomic_inc_return(&compat84_notify_seq);
 	}
 
@@ -1748,44 +1875,39 @@ static int compat84_notify_resource_state(struct sk_buff *skb, unsigned int seq,
 			goto failed;
 	}
 
-	/*
-	 * Fused SIB_STATE_CHANGE DRBD_EVENT, see compat84_event_get(): a
-	 * role/suspend change is resource-wide, but 8.4's wire word is per
-	 * device. Multicast path only; the initial-state replay appends to a
-	 * dump. !info means NOTIFY_DESTROY, which has no transition to report.
-	 */
-	if (multicast && info && (type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
-		struct drbd_device *device;
-		int vnr;
-
-		rcu_read_lock();
-		idr_for_each_entry(&resource->devices, device, vnr) {
-			union drbd_state prev, new;
-
-			compat84_event_get(device, &prev, &new);
-			prev.role = info->old_res_role;
-			new.role = info->res_role;
-			prev.susp = info->old_res_susp;
-			new.susp = info->res_susp || info->res_susp_quorum;
-			prev.susp_nod = info->old_res_susp_nod;
-			new.susp_nod = info->res_susp_nod;
-			prev.susp_fen = info->old_res_susp_fen;
-			new.susp_fen = info->res_susp_fen;
-			compat84_event_put(device, prev, new);
-		}
-		rcu_read_unlock();
-	}
 	if (multicast)
-		compat84_event_flush(resource, type);
+		compat84_fuse_resource_state(resource, info, type);
 
 	return 0;
 
 nla_put_failure:
 	nlmsg_free(skb);
 failed:
-	drbd_err(resource, "Error %d while broadcasting event. Event seq:%u\n",
-		err, seq);
+	drbd_err_ratelimit(resource, "Error %d while broadcasting event. Event seq:%u\n",
+			   err, seq);
+	/*
+	 * The fused DRBD_EVENT is a message of its own: still send it. A
+	 * failed multicast has reached every other listener anyway.
+	 */
+	if (multicast)
+		compat84_fuse_resource_state(resource, info, type);
 	return err;
+}
+
+static void compat84_fuse_device_state(struct drbd_device *device,
+				       struct drbd_device_info *info,
+				       enum drbd_notification_type type)
+{
+	/* Fused SIB_STATE_CHANGE DRBD_EVENT, see compat84_event_get(). */
+	if (info && (type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
+		union drbd_state prev, new;
+
+		compat84_event_get(device, &prev, &new);
+		prev.disk = drbd_disk_state_84(info->old_dev_disk_state);
+		new.disk = drbd_disk_state_84(info->dev_disk_state);
+		compat84_event_put(device, prev, new);
+	}
+	compat84_event_flush(device->resource, type);
 }
 
 static int compat84_notify_device_state(struct sk_buff *skb, unsigned int seq,
@@ -1796,7 +1918,7 @@ static int compat84_notify_device_state(struct sk_buff *skb, unsigned int seq,
 	struct drbd_device_statistics device_statistics;
 	struct device_statistics statistics_84;
 	struct drbd_genlmsghdr *dh;
-	bool multicast = false;
+	const bool multicast = !skb;
 	int err;
 
 	if (!skb) {
@@ -1804,7 +1926,6 @@ static int compat84_notify_device_state(struct sk_buff *skb, unsigned int seq,
 		err = -ENOMEM;
 		if (!skb)
 			goto failed;
-		multicast = true;
 		seq = atomic_inc_return(&compat84_notify_seq);
 	}
 
@@ -1860,26 +1981,59 @@ static int compat84_notify_device_state(struct sk_buff *skb, unsigned int seq,
 			goto failed;
 	}
 
-	/* Fused SIB_STATE_CHANGE DRBD_EVENT, see compat84_event_get(). */
-	if (multicast && info && (type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
-		union drbd_state prev, new;
-
-		compat84_event_get(device, &prev, &new);
-		prev.disk = drbd_disk_state_84(info->old_dev_disk_state);
-		new.disk = drbd_disk_state_84(info->dev_disk_state);
-		compat84_event_put(device, prev, new);
-	}
 	if (multicast)
-		compat84_event_flush(device->resource, type);
+		compat84_fuse_device_state(device, info, type);
 
 	return 0;
 
 nla_put_failure:
 	nlmsg_free(skb);
 failed:
-	drbd_err(device, "Error %d while broadcasting event. Event seq:%u\n",
-		err, seq);
+	drbd_err_ratelimit(device, "Error %d while broadcasting event. Event seq:%u\n",
+			   err, seq);
+	/*
+	 * The fused DRBD_EVENT is a message of its own: still send it. A
+	 * failed multicast has reached every other listener anyway.
+	 */
+	if (multicast)
+		compat84_fuse_device_state(device, info, type);
 	return err;
+}
+
+static void compat84_fuse_connection_state(struct drbd_connection *connection,
+					   struct drbd_connection_info *info,
+					   enum drbd_notification_type type)
+{
+	/*
+	 * Fused SIB_STATE_CHANGE DRBD_EVENT, see compat84_event_get(), for
+	 * every device behind this connection. state.conn takes the cstate
+	 * only when the peer device is not itself replicating (repl_state <=
+	 * L_OFF), matching combined_conn_state(). A peer-device notification
+	 * in the same state change knows the replication state before and
+	 * after it, so the cstate is recorded for it to decide with.
+	 */
+	if (info && (type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
+		struct drbd_peer_device *peer_device;
+		int vnr;
+
+		rcu_read_lock();
+		idr_for_each_entry(&connection->peer_devices, peer_device, vnr) {
+			union drbd_state prev, new;
+
+			compat84_event_get(peer_device->device, &prev, &new);
+			prev.peer = info->old_conn_role;
+			new.peer = info->conn_role;
+			if (peer_device->repl_state[NOW] <= L_OFF) {
+				prev.conn = info->old_conn_connection_state;
+				new.conn = info->conn_connection_state;
+			}
+			compat84_event_put(peer_device->device, prev, new);
+			peer_device->device->bcast_cstate_prev_84 = info->old_conn_connection_state;
+			peer_device->device->bcast_cstate_new_84 = info->conn_connection_state;
+		}
+		rcu_read_unlock();
+	}
+	compat84_event_flush(connection->resource, type);
 }
 
 static int compat84_notify_connection_state(struct sk_buff *skb, unsigned int seq,
@@ -1889,7 +2043,7 @@ static int compat84_notify_connection_state(struct sk_buff *skb, unsigned int se
 {
 	struct drbd_connection_statistics connection_statistics;
 	struct drbd_genlmsghdr *dh;
-	bool multicast = false;
+	const bool multicast = !skb;
 	int err;
 
 	if (!skb) {
@@ -1897,7 +2051,6 @@ static int compat84_notify_connection_state(struct sk_buff *skb, unsigned int se
 		err = -ENOMEM;
 		if (!skb)
 			goto failed;
-		multicast = true;
 		seq = atomic_inc_return(&compat84_notify_seq);
 	}
 
@@ -1907,7 +2060,8 @@ static int compat84_notify_connection_state(struct sk_buff *skb, unsigned int se
 		goto nla_put_failure;
 	dh->minor = -1U;
 	dh->ret_code = NO_ERROR;
-	if (compat84_put_cfg_context(skb, connection->resource, connection, NULL) ||
+	if (compat84_put_cfg_context(skb, connection->resource,
+				     compat84_reported_connection(connection), NULL) ||
 	    compat84_put_notification_header(skb, type))
 		goto nla_put_failure;
 	if ((type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
@@ -1939,46 +2093,63 @@ static int compat84_notify_connection_state(struct sk_buff *skb, unsigned int se
 			goto failed;
 	}
 
-	/*
-	 * Fused SIB_STATE_CHANGE DRBD_EVENT, see compat84_event_get(), for
-	 * every device behind this connection. state.conn takes the cstate
-	 * only when the peer device is not itself replicating (repl_state <=
-	 * L_OFF), matching combined_conn_state(). A peer-device notification
-	 * in the same state change knows the replication state before and
-	 * after it, so the cstate is recorded for it to decide with.
-	 */
-	if (multicast && info && (type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
-		struct drbd_peer_device *peer_device;
-		int vnr;
-
-		rcu_read_lock();
-		idr_for_each_entry(&connection->peer_devices, peer_device, vnr) {
-			union drbd_state prev, new;
-
-			compat84_event_get(peer_device->device, &prev, &new);
-			prev.peer = info->old_conn_role;
-			new.peer = info->conn_role;
-			if (peer_device->repl_state[NOW] <= L_OFF) {
-				prev.conn = info->old_conn_connection_state;
-				new.conn = info->conn_connection_state;
-			}
-			compat84_event_put(peer_device->device, prev, new);
-			peer_device->device->bcast_cstate_prev_84 = info->old_conn_connection_state;
-			peer_device->device->bcast_cstate_new_84 = info->conn_connection_state;
-		}
-		rcu_read_unlock();
-	}
 	if (multicast)
-		compat84_event_flush(connection->resource, type);
+		compat84_fuse_connection_state(connection, info, type);
 
 	return 0;
 
 nla_put_failure:
 	nlmsg_free(skb);
 failed:
-	drbd_err(connection, "Error %d while broadcasting event. Event seq:%u\n",
-		err, seq);
+	drbd_err_ratelimit(connection, "Error %d while broadcasting event. Event seq:%u\n",
+			   err, seq);
+	/*
+	 * The fused DRBD_EVENT is a message of its own: still send it. A
+	 * failed multicast has reached every other listener anyway.
+	 */
+	if (multicast)
+		compat84_fuse_connection_state(connection, info, type);
 	return err;
+}
+
+static void compat84_fuse_peer_device_state(struct drbd_peer_device *peer_device,
+					    struct drbd_peer_device_info *info,
+					    enum drbd_notification_type type)
+{
+	/*
+	 * Fused SIB_STATE_CHANGE DRBD_EVENT, see compat84_event_get().
+	 * state.conn takes the repl_state while it is actively replicating
+	 * (> L_OFF) and otherwise the cstate the connection hook recorded,
+	 * matching combined_conn_state(). The frequent RS_PROGRESS notifications
+	 * arrive here with old == new and send nothing.
+	 *
+	 * aftr_isp comes from peer_resync_susp_dependency on both sides; see
+	 * peer_device_state_change_to_info() for why the old side is exact.
+	 */
+	if (info && (type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
+		struct drbd_device *device = peer_device->device;
+		union drbd_state prev, new;
+
+		compat84_event_get(device, &prev, &new);
+		prev.pdsk = drbd_disk_state_84(info->old_peer_disk_state);
+		new.pdsk = drbd_disk_state_84(info->peer_disk_state);
+		if (info->old_peer_repl_state > L_OFF)
+			prev.conn = info->old_peer_repl_state;
+		else if (device->bcast_cstate_prev_84 >= 0)
+			prev.conn = device->bcast_cstate_prev_84;
+		if (info->peer_repl_state > L_OFF)
+			new.conn = info->peer_repl_state;
+		else if (device->bcast_cstate_new_84 >= 0)
+			new.conn = device->bcast_cstate_new_84;
+		prev.user_isp = info->old_peer_resync_susp_user;
+		new.user_isp = info->peer_resync_susp_user;
+		prev.peer_isp = info->old_peer_resync_susp_peer;
+		new.peer_isp = info->peer_resync_susp_peer;
+		prev.aftr_isp = info->old_peer_resync_susp_dependency;
+		new.aftr_isp = info->peer_resync_susp_dependency;
+		compat84_event_put(device, prev, new);
+	}
+	compat84_event_flush(peer_device->device->resource, type);
 }
 
 static int compat84_notify_peer_device_state(struct sk_buff *skb, unsigned int seq,
@@ -1990,7 +2161,7 @@ static int compat84_notify_peer_device_state(struct sk_buff *skb, unsigned int s
 	struct peer_device_statistics statistics_84;
 	struct drbd_resource *resource = peer_device->device->resource;
 	struct drbd_genlmsghdr *dh;
-	bool multicast = false;
+	const bool multicast = !skb;
 	int err;
 
 	if (!skb) {
@@ -1998,7 +2169,6 @@ static int compat84_notify_peer_device_state(struct sk_buff *skb, unsigned int s
 		err = -ENOMEM;
 		if (!skb)
 			goto failed;
-		multicast = true;
 		seq = atomic_inc_return(&compat84_notify_seq);
 	}
 
@@ -2008,7 +2178,9 @@ static int compat84_notify_peer_device_state(struct sk_buff *skb, unsigned int s
 		goto nla_put_failure;
 	dh->minor = -1U;
 	dh->ret_code = NO_ERROR;
-	if (compat84_put_cfg_context(skb, resource, peer_device->connection, peer_device->device) ||
+	if (compat84_put_cfg_context(skb, resource,
+				     compat84_reported_connection(peer_device->connection),
+				     peer_device->device) ||
 	    compat84_put_notification_header(skb, type))
 		goto nla_put_failure;
 	if ((type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
@@ -2051,49 +2223,22 @@ static int compat84_notify_peer_device_state(struct sk_buff *skb, unsigned int s
 			goto failed;
 	}
 
-	/*
-	 * Fused SIB_STATE_CHANGE DRBD_EVENT, see compat84_event_get().
-	 * state.conn takes the repl_state while it is actively replicating
-	 * (> L_OFF) and otherwise the cstate the connection hook recorded,
-	 * matching combined_conn_state(). The frequent RS_PROGRESS notifications
-	 * arrive here with old == new and send nothing.
-	 *
-	 * aftr_isp comes from peer_resync_susp_dependency on both sides; see
-	 * peer_device_state_change_to_info() for why the old side is exact.
-	 */
-	if (multicast && info && (type & ~NOTIFY_FLAGS) != NOTIFY_DESTROY) {
-		struct drbd_device *device = peer_device->device;
-		union drbd_state prev, new;
-
-		compat84_event_get(device, &prev, &new);
-		prev.pdsk = drbd_disk_state_84(info->old_peer_disk_state);
-		new.pdsk = drbd_disk_state_84(info->peer_disk_state);
-		if (info->old_peer_repl_state > L_OFF)
-			prev.conn = info->old_peer_repl_state;
-		else if (device->bcast_cstate_prev_84 >= 0)
-			prev.conn = device->bcast_cstate_prev_84;
-		if (info->peer_repl_state > L_OFF)
-			new.conn = info->peer_repl_state;
-		else if (device->bcast_cstate_new_84 >= 0)
-			new.conn = device->bcast_cstate_new_84;
-		prev.user_isp = info->old_peer_resync_susp_user;
-		new.user_isp = info->peer_resync_susp_user;
-		prev.peer_isp = info->old_peer_resync_susp_peer;
-		new.peer_isp = info->peer_resync_susp_peer;
-		prev.aftr_isp = info->old_peer_resync_susp_dependency;
-		new.aftr_isp = info->peer_resync_susp_dependency;
-		compat84_event_put(device, prev, new);
-	}
 	if (multicast)
-		compat84_event_flush(peer_device->device->resource, type);
+		compat84_fuse_peer_device_state(peer_device, info, type);
 
 	return 0;
 
 nla_put_failure:
 	nlmsg_free(skb);
 failed:
-	drbd_err(peer_device, "Error %d while broadcasting event. Event seq:%u\n",
-		err, seq);
+	drbd_err_ratelimit(peer_device, "Error %d while broadcasting event. Event seq:%u\n",
+			   err, seq);
+	/*
+	 * The fused DRBD_EVENT is a message of its own: still send it. A
+	 * failed multicast has reached every other listener anyway.
+	 */
+	if (multicast)
+		compat84_fuse_peer_device_state(peer_device, info, type);
 	return err;
 }
 
@@ -2104,6 +2249,42 @@ static int compat84_notify_path_state(struct sk_buff *skb, unsigned int seq,
 				      enum drbd_notification_type type)
 {
 	return 0;
+}
+
+/*
+ * Fused SIB_HELPER_PRE/SIB_HELPER_POST DRBD_EVENT: drbd_khelper()
+ * notifies with NOTIFY_CALL before running the helper and
+ * NOTIFY_RESPONSE after, matching mainline's two drbd_bcast_event()
+ * calls. A connection-scoped helper (fence-peer) has no device, so
+ * fan out over every device behind the connection. Never deduped:
+ * every helper invocation is reported.
+ */
+static void compat84_fuse_helper(struct drbd_device *device,
+				 struct drbd_connection *connection,
+				 const char *name, int status,
+				 enum drbd_notification_type type)
+{
+	enum drbd_state_info_bcast_reason reason =
+		(type & ~NOTIFY_FLAGS) == NOTIFY_CALL ? SIB_HELPER_PRE : SIB_HELPER_POST;
+
+	if (device) {
+		compat84_emit_event(device, reason, 0, 0, name, status);
+	} else {
+		struct drbd_peer_device *peer_device;
+		int vnr;
+
+		rcu_read_lock();
+		idr_for_each_entry(&connection->peer_devices, peer_device, vnr) {
+			struct drbd_device *dev = peer_device->device;
+
+			kref_get(&dev->kref);
+			rcu_read_unlock();
+			compat84_emit_event(dev, reason, 0, 0, name, status);
+			kref_put(&dev->kref, drbd_destroy_device);
+			rcu_read_lock();
+		}
+		rcu_read_unlock();
+	}
 }
 
 /* Helper events are never replayed, so "skb" is always NULL here. */
@@ -2133,7 +2314,8 @@ static int compat84_notify_helper(struct sk_buff *skb, unsigned int seq,
 		goto fail;
 	dh->minor = device ? device->minor : -1;
 	dh->ret_code = NO_ERROR;
-	if (compat84_put_cfg_context(skb, resource, connection, device) ||
+	if (compat84_put_cfg_context(skb, resource, compat84_reported_connection(connection),
+				     device) ||
 	    compat84_put_notification_header(skb, type) ||
 	    drbd_helper_info_to_skb(skb, &helper_info))
 		goto fail;
@@ -2144,44 +2326,16 @@ static int compat84_notify_helper(struct sk_buff *skb, unsigned int seq,
 	if (err && err != -ESRCH)
 		goto fail;
 
-	/*
-	 * Fused SIB_HELPER_PRE/SIB_HELPER_POST DRBD_EVENT: drbd_khelper()
-	 * notifies with NOTIFY_CALL before running the helper and
-	 * NOTIFY_RESPONSE after, matching mainline's two drbd_bcast_event()
-	 * calls. A connection-scoped helper (fence-peer) has no device, so
-	 * fan out over every device behind the connection. Never deduped:
-	 * every helper invocation is reported.
-	 */
-	{
-		enum drbd_state_info_bcast_reason reason =
-			(type & ~NOTIFY_FLAGS) == NOTIFY_CALL ? SIB_HELPER_PRE : SIB_HELPER_POST;
-
-		if (device) {
-			compat84_emit_event(device, reason, 0, 0, name, status);
-		} else {
-			struct drbd_peer_device *peer_device;
-			int vnr;
-
-			rcu_read_lock();
-			idr_for_each_entry(&connection->peer_devices, peer_device, vnr) {
-				struct drbd_device *dev = peer_device->device;
-
-				kref_get(&dev->kref);
-				rcu_read_unlock();
-				compat84_emit_event(dev, reason, 0, 0, name, status);
-				kref_put(&dev->kref, drbd_destroy_device);
-				rcu_read_lock();
-			}
-			rcu_read_unlock();
-		}
-	}
+	compat84_fuse_helper(device, connection, name, status, type);
 
 	return 0;
 
 fail:
 	nlmsg_free(skb);
-	drbd_err(resource, "Error %d while broadcasting event. Event seq:%u\n",
-		err, seq);
+	drbd_err_ratelimit(resource, "Error %d while broadcasting event. Event seq:%u\n",
+			   err, seq);
+	/* The fused DRBD_EVENTs are messages of their own, still send them. */
+	compat84_fuse_helper(device, connection, name, status, type);
 	return err;
 }
 
@@ -2298,14 +2452,13 @@ static bool compat84_dump_filter(struct netlink_callback *cb, int holder_nr)
  * device->ldev->md.flags masked to the 8.4 bits, OR'd with the persisted
  * peer's flags, exactly as drbd_md_encode_84() builds the on-disk value.
  * Caller holds get_ldev(). Needs no live peer_device: the persisted peer
- * slot (md.peers[!md.node_id]) is valid from attach on, so pre-existing
+ * slot (drbd_md_peer_84()) is valid from attach on, so pre-existing
  * 8.4 metadata reports correctly before the first connect.
  */
 static u32 compat84_pack_disk_flags_84(struct drbd_device *device)
 {
 	struct drbd_md *md = &device->ldev->md;
-	int peer_node_id = !md->node_id;
-	struct drbd_peer_md *peer_md = &md->peers[peer_node_id];
+	struct drbd_peer_md *peer_md = drbd_md_peer_84(md);
 	u32 flags = md->flags & MDF_84_MASK;
 
 	flags |= peer_md->flags & MDF_84_PEER_MASK;
@@ -2373,8 +2526,7 @@ static int compat84_fill_state_info(struct drbd_device *device, struct state_inf
 
 	if (got_ldev) {
 		struct drbd_md *md = &device->ldev->md;
-		int peer_node_id = !md->node_id;
-		struct drbd_peer_md *peer_md = &md->peers[peer_node_id];
+		struct drbd_peer_md *peer_md = drbd_md_peer_84(md);
 		u64 uuid[UI_SIZE] = { };
 
 		spin_lock_irq(&md->uuid_lock);
@@ -2509,6 +2661,8 @@ static int compat84_put_status_info(struct sk_buff *skb, struct drbd_device *dev
 	struct res_opts res_opts;
 	struct state_info si;
 	bool exclude_sensitive = reason != SIB_GET_STATUS_REPLY || !capable(CAP_SYS_ADMIN);
+	struct drbd_connection *connection;
+	bool configured;
 	int got_ldev;
 	int err;
 
@@ -2517,10 +2671,13 @@ static int compat84_put_status_info(struct sk_buff *skb, struct drbd_device *dev
 	/*
 	 * Mainline passes the_only_connection(resource) here for the doit
 	 * reply, every dumpit row and the broadcast alike; the local RCU
-	 * section is needed for the doit caller.
+	 * section is needed for the doit caller. The net_conf below follows
+	 * the same decision.
 	 */
 	rcu_read_lock();
-	err = compat84_put_cfg_context(skb, resource, compat84_single_connection(resource), device);
+	connection = compat84_reported_connection(compat84_single_connection(resource));
+	configured = connection;
+	err = compat84_put_cfg_context(skb, resource, connection, device);
 	rcu_read_unlock();
 	if (err)
 		goto out;
@@ -2539,7 +2696,7 @@ static int compat84_put_status_info(struct sk_buff *skb, struct drbd_device *dev
 		compat84_pack_disk_conf_84(&dc, disk_conf, peer_device);
 		err = disk_conf_to_skb(skb, &dc);
 	}
-	if (!err && peer_device) {
+	if (!err && peer_device && configured) {
 		struct drbd_net_conf *nc =
 			rcu_dereference(peer_device->connection->transport.net_conf);
 
@@ -2616,7 +2773,8 @@ static int compat84_emit_event(struct drbd_device *device,
 fail:
 	nlmsg_free(skb);
 failed_sent:
-	drbd_err(device, "Error %d while broadcasting fused event. Reason:%u\n", err, reason);
+	drbd_err_ratelimit(device, "Error %d while broadcasting fused event. Reason:%u\n",
+			   err, reason);
 	return err;
 }
 
@@ -2697,7 +2855,8 @@ next_resource:
 
 			dh->minor = -1U;
 			dh->ret_code = NO_ERROR;
-			connection = compat84_single_connection(resource);
+			connection = compat84_reported_connection(
+				compat84_single_connection(resource));
 			if (compat84_put_cfg_context(skb, resource, connection, NULL))
 				goto cancel;
 			if (connection) {
@@ -3200,24 +3359,113 @@ static bool compat84_result_ok(int result)
 }
 
 /*
- * A v1 disconnect deletes the connection's path (8.4 forgets the
- * connection's addresses once it is StandAlone) but keeps the connection
- * and its peer devices, so the next connect has to pick it up again.
- * Returns that path-less connection's peer node id, or -1 if there is none.
+ * DRBD 9 keeps a StandAlone connection and its peer devices, so the next
+ * connect has to take it over; see compat84_conn_is_standalone(). Sets
+ * @peer_node_id to that connection's peer node id, or to -1 if the
+ * resource has no connection yet. Like 8.4, refuses a connection that is
+ * not StandAlone with ERR_NET_CONFIGURED.
  */
-static int compat84_pathless_peer_node_id(struct drbd_resource *resource)
+static enum drbd_ret_code compat84_reusable_peer_node_id(struct drbd_resource *resource,
+							  int *peer_node_id)
 {
 	struct drbd_connection *connection;
-	int peer_node_id = -1;
+	enum drbd_ret_code retcode = NO_ERROR;
 
+	*peer_node_id = -1;
 	rcu_read_lock();
-	connection = list_first_or_null_rcu(&resource->connections,
-					     struct drbd_connection, connections);
-	if (connection && list_empty(&connection->transport.paths))
-		peer_node_id = connection->peer_node_id;
+	connection = compat84_single_connection(resource);
+	if (connection) {
+		if (compat84_conn_is_standalone(connection))
+			*peer_node_id = connection->peer_node_id;
+		else
+			retcode = ERR_NET_CONFIGURED;
+	}
 	rcu_read_unlock();
 
-	return peer_node_id;
+	return retcode;
+}
+
+/*
+ * A v1 disconnect deletes the path of the connection, but a connection
+ * that went StandAlone on its own keeps it. Delete it before connect adds
+ * the requested one, whatever its addresses: 8.4 has forgotten them by
+ * now, and the new connect may name others. adm_del_path() looks the path
+ * up by the request's addresses, so pass it the old ones for the call.
+ */
+static void compat84_del_old_path(struct drbd_adm_ctx *ctx)
+{
+	struct compat84_req *req = compat84_req(ctx);
+	u8 my_addr[sizeof(req->ctx_my_addr)], peer_addr[sizeof(req->ctx_peer_addr)];
+	u32 my_addr_len = req->ctx_my_addr_len, peer_addr_len = req->ctx_peer_addr_len;
+	struct drbd_path *path;
+	bool found = false;
+
+	memcpy(my_addr, req->ctx_my_addr, sizeof(my_addr));
+	memcpy(peer_addr, req->ctx_peer_addr, sizeof(peer_addr));
+
+	rcu_read_lock();
+	path = list_first_or_null_rcu(&ctx->connection->transport.paths,
+				      struct drbd_path, list);
+	if (path) {
+		req->ctx_my_addr_len = min_t(u32, path->my_addr_len, sizeof(req->ctx_my_addr));
+		memcpy(req->ctx_my_addr, &path->my_addr, req->ctx_my_addr_len);
+		req->ctx_peer_addr_len = min_t(u32, path->peer_addr_len,
+					       sizeof(req->ctx_peer_addr));
+		memcpy(req->ctx_peer_addr, &path->peer_addr, req->ctx_peer_addr_len);
+		found = true;
+	}
+	rcu_read_unlock();
+
+	if (found)
+		drbd_adm_del_path(ctx);
+	else
+		ctx->result = NO_ERROR;
+
+	memcpy(req->ctx_my_addr, my_addr, sizeof(my_addr));
+	req->ctx_my_addr_len = my_addr_len;
+	memcpy(req->ctx_peer_addr, peer_addr, sizeof(peer_addr));
+	req->ctx_peer_addr_len = peer_addr_len;
+}
+
+/*
+ * 8.4 starts every connect from the default net options. Apply the
+ * request's options to the taken-over connection the same way; fencing,
+ * a disk option on 8.4, survives (see compat84_overlay_net_conf()).
+ */
+static void compat84_reset_net_opts(struct drbd_adm_ctx *ctx)
+{
+	bool orig_set_defaults = ctx->set_defaults;
+
+	ctx->set_defaults = true;
+	drbd_adm_net_opts(ctx);
+	ctx->set_defaults = orig_set_defaults;
+}
+
+/*
+ * The pause-sync stashed before the first connect (see
+ * compat84_pause_sync_unconnected()): apply it to the new peer devices
+ * before the path is added, so that the first resync cannot start
+ * unpaused. The stash is cleared only once the connect succeeded, so a
+ * failed connect keeps it for the next one.
+ */
+static void compat84_pending_pause(struct drbd_adm_ctx *ctx, bool clear)
+{
+	struct drbd_peer_device *peer_device;
+	int vnr;
+
+	mutex_lock(&ctx->resource->adm_mutex);
+	idr_for_each_entry(&ctx->connection->peer_devices, peer_device, vnr) {
+		struct drbd_device *device = peer_device->device;
+
+		if (!device->pending_resync_susp_user_84)
+			continue;
+		if (clear)
+			device->pending_resync_susp_user_84 = false;
+		else
+			change_resync_susp_user(peer_device, true,
+						CS_VERBOSE | CS_SERIALIZE);
+	}
+	mutex_unlock(&ctx->resource->adm_mutex);
 }
 
 int drbd_nl_connect_doit(struct sk_buff *skb, struct genl_info *info)
@@ -3226,7 +3474,8 @@ int drbd_nl_connect_doit(struct sk_buff *skb, struct genl_info *info)
 	struct compat84_req *req = compat84_req(ctx);
 	struct drbd_connection *connection;
 	bool reused, path_added = false, node_ids_unset;
-	int pathless_id;
+	enum drbd_ret_code retcode;
+	int reused_id;
 	u32 peer_node_id;
 
 	if (!req->reply_skb)
@@ -3237,10 +3486,28 @@ int drbd_nl_connect_doit(struct sk_buff *skb, struct genl_info *info)
 	node_ids_unset = ctx->resource->res_opts.node_id == -1;
 	mutex_unlock(&ctx->resource->adm_mutex);
 
-	pathless_id = compat84_pathless_peer_node_id(ctx->resource);
-	reused = pathless_id >= 0;
+	retcode = compat84_reusable_peer_node_id(ctx->resource, &reused_id);
+	if (retcode != NO_ERROR) {
+		ctx->result = retcode;
+		return 0;
+	}
+	reused = reused_id >= 0;
 	if (reused) {
-		peer_node_id = pathless_id;
+		u32 derived_id;
+
+		/*
+		 * The node ids stay until down: the metadata slots depend on
+		 * them. If the addresses changed so that they now give other
+		 * ids, a peer that started with these addresses uses those,
+		 * and the protocol 110 handshake fails on every attempt with
+		 * "Peer presented a node_id ...". Say what helps.
+		 */
+		peer_node_id = reused_id;
+		if (!compat84_connect_peer_node_id(req, &derived_id) &&
+		    derived_id != peer_node_id)
+			drbd_warn(ctx->resource,
+				  "these addresses give peer node id %u, keeping %u until down; if the peer started with them, run down and up here\n",
+				  derived_id, peer_node_id);
 	} else if (compat84_connect_peer_node_id(req, &peer_node_id)) {
 		drbd_adm_msg(ctx, "%s",
 			     "could not determine a peer node id from the given addresses");
@@ -3274,9 +3541,13 @@ int drbd_nl_connect_doit(struct sk_buff *skb, struct genl_info *info)
 	kref_debug_get(&connection->kref_debug, 2);
 	ctx->connection = connection;
 
-	/* A reused connection still has the previous connect's net options. */
-	if (reused)
-		drbd_adm_net_opts(ctx);
+	if (reused) {
+		compat84_del_old_path(ctx);
+		if (compat84_result_ok(ctx->result))
+			compat84_reset_net_opts(ctx);
+	} else {
+		compat84_pending_pause(ctx, false);
+	}
 	if (compat84_result_ok(ctx->result)) {
 		drbd_adm_new_path(ctx);
 		path_added = compat84_result_ok(ctx->result);
@@ -3319,6 +3590,8 @@ int drbd_nl_connect_doit(struct sk_buff *skb, struct genl_info *info)
 	 * compat84_apply_pending_stash() writes its own outcomes to
 	 * ctx->result.
 	 */
+	if (!reused)
+		compat84_pending_pause(ctx, true);
 	compat84_apply_pending_stash(ctx);
 	ctx->result = NO_ERROR;
 	return 0;
@@ -3337,7 +3610,7 @@ int drbd_nl_disconnect_doit(struct sk_buff *skb, struct genl_info *info)
 	/*
 	 * 8.4 forgets a StandAlone connection's addresses, so that the next
 	 * connect may name different ones; do the same by deleting the path.
-	 * drbd_nl_connect_doit() then reuses the path-less connection.
+	 * drbd_nl_connect_doit() then takes the connection over.
 	 */
 	drbd_adm_del_path(ctx);
 	return 0;
@@ -3397,6 +3670,11 @@ int drbd_nl_start_ov_doit(struct sk_buff *skb, struct genl_info *info)
 
 	if (!compat84_req(ctx)->reply_skb)
 		return 0;
+	if (!ctx->peer_device) {
+		/* What 8.4 returned without a connection. */
+		ctx->result = SS_NEED_CONNECTION;
+		return 0;
+	}
 	return drbd_adm_start_ov(ctx);
 }
 
@@ -3428,7 +3706,7 @@ int drbd_nl_detach_doit(struct sk_buff *skb, struct genl_info *info)
 	if (!compat84_req(ctx)->reply_skb)
 		return 0;
 	drbd_adm_detach(ctx);
-	if (ctx->result == NO_ERROR) {
+	if (compat84_result_ok(ctx->result)) {
 		/*
 		 * Bound the stashes to the attach that produced them, or a
 		 * detach without ever connecting followed by an attach that
@@ -3457,13 +3735,137 @@ int drbd_nl_invalidate_doit(struct sk_buff *skb, struct genl_info *info)
 	return drbd_adm_invalidate(ctx);
 }
 
+/*
+ * drbd_bmio_set_n_write() for the 8.4 peer slot, which has no peer device
+ * yet: record the full sync in the meta-data first, so that a crash before
+ * the bitmap is written does not lose it. 8.4 meta-data has exactly one
+ * bitmap slot and no changed-block-tracking slot, so "all bits" is that
+ * slot.
+ */
+static int compat84_bmio_set_n_write(struct drbd_device *device,
+				     struct drbd_peer_device *peer_device)
+{
+	struct drbd_peer_md *peer_md = drbd_md_peer_84(&device->ldev->md);
+	int rv;
+
+	if (!test_and_set_bit(__MDF_PEER_FULL_SYNC, &peer_md->flags))
+		drbd_md_mark_dirty(device);
+	drbd_md_sync(device);
+	drbd_bm_set_all(device);
+
+	rv = drbd_bm_write(device, NULL);
+	if (!rv) {
+		if (test_and_clear_bit(__MDF_PEER_FULL_SYNC, &peer_md->flags))
+			drbd_md_mark_dirty(device);
+		drbd_md_sync(device);
+	}
+	return rv;
+}
+
+/*
+ * The bits set by compat84_invalidate_peer_unconnected() survive the
+ * connect only if the handshake decides on a bitmap-based resync. 8.4
+ * created a new current UUID as soon as a Primary lost its peer; DRBD 9
+ * defers that to the first write. On an idle Primary both sides would
+ * still have the same current UUID, the handshake would find nothing to
+ * sync and clear the bitmap. Mint the generation the first write would
+ * mint, so that the old current UUID becomes the peer slot's bitmap UUID.
+ * MINT_UNNECESSARY means a former mint already recorded the divergence.
+ */
+static bool compat84_mint_for_invalidate_peer(struct drbd_device *device)
+{
+	enum drbd_mint_outcome outcome;
+	bool through_executor;
+
+	through_executor = drbd_gen_obligation_mint_start(device);
+	outcome = drbd_uuid_new_current(device, false);
+	if (through_executor) {
+		drbd_gen_obligation_mint_done(device, outcome);
+		wake_up(&device->misc_wait);
+	}
+	return outcome == MINT_MINTED || outcome == MINT_UNNECESSARY;
+}
+
+/*
+ * invalidate-remote before the first connect. Like 8.4 on a StandAlone
+ * device: a Primary marks everything out of sync, so the resync it gets on
+ * connect anyway becomes a full one; a Secondary needs a connection. With
+ * DRBD 9 meta-data the peer's slot is not known before the connect.
+ */
+static int compat84_invalidate_peer_unconnected(struct drbd_adm_ctx *ctx)
+{
+	struct drbd_device *device = ctx->device;
+	struct drbd_resource *resource = device->resource;
+	int retcode; /* enum drbd_ret_code rsp. enum drbd_state_rv */
+
+	if (!get_ldev(device)) {
+		ctx->result = ERR_NO_DISK;
+		return 0;
+	}
+	if (mutex_lock_interruptible(&resource->adm_mutex)) {
+		retcode = ERR_INTR;
+		goto out;
+	}
+	if (!list_empty(&device->peer_devices)) {
+		/* A connect came in since the request was resolved. */
+		retcode = SS_IN_TRANSIENT_STATE;
+	} else if (resource->role[NOW] != R_PRIMARY ||
+		   !test_bit(LEGACY_84_MD, &device->flags) || !device->bitmap) {
+		retcode = SS_NEED_CONNECTION;
+	} else {
+		drbd_suspend_io(device, READ_AND_WRITE);
+		wait_event(device->misc_wait, !atomic_read(&device->pending_bitmap_work.n));
+		retcode = SS_SUCCESS;
+		if (drbd_bitmap_io(device, &compat84_bmio_set_n_write,
+				   "set_n_write from invalidate_peer", BM_LOCK_ALL, NULL) ||
+		    !compat84_mint_for_invalidate_peer(device))
+			retcode = ERR_IO_MD_DISK;
+		drbd_resume_io(device);
+	}
+	mutex_unlock(&resource->adm_mutex);
+out:
+	put_ldev(device);
+	ctx->result = retcode;
+	return 0;
+}
+
 int drbd_nl_inval_peer_doit(struct sk_buff *skb, struct genl_info *info)
 {
 	struct drbd_adm_ctx *ctx = info->user_ptr[0];
 
 	if (!compat84_req(ctx)->reply_skb)
 		return 0;
+	if (!ctx->peer_device)
+		return compat84_invalidate_peer_unconnected(ctx);
 	return drbd_adm_invalidate_peer(ctx);
+}
+
+/*
+ * pause-sync and resume-sync before the first connect. 8.4 kept the pause
+ * flag on the device, so a resync after the first connect started paused.
+ * Stash it; drbd_nl_connect_doit() applies it to the new peer device
+ * before connecting.
+ */
+static int compat84_pause_sync_unconnected(struct drbd_adm_ctx *ctx, bool pause)
+{
+	struct drbd_device *device = ctx->device;
+	struct drbd_resource *resource = device->resource;
+	int retcode = NO_ERROR; /* enum drbd_ret_code rsp. enum drbd_state_rv */
+
+	if (mutex_lock_interruptible(&resource->adm_mutex)) {
+		ctx->result = ERR_INTR;
+		return 0;
+	}
+	if (!list_empty(&device->peer_devices))
+		/* A connect came in since the request was resolved. */
+		retcode = SS_IN_TRANSIENT_STATE;
+	else if (device->pending_resync_susp_user_84 == pause)
+		retcode = pause ? ERR_PAUSE_IS_SET : ERR_PAUSE_IS_CLEAR;
+	else
+		device->pending_resync_susp_user_84 = pause;
+	mutex_unlock(&resource->adm_mutex);
+	ctx->result = retcode;
+	return 0;
 }
 
 int drbd_nl_pause_sync_doit(struct sk_buff *skb, struct genl_info *info)
@@ -3472,6 +3874,8 @@ int drbd_nl_pause_sync_doit(struct sk_buff *skb, struct genl_info *info)
 
 	if (!compat84_req(ctx)->reply_skb)
 		return 0;
+	if (!ctx->peer_device)
+		return compat84_pause_sync_unconnected(ctx, true);
 	return drbd_adm_pause_sync(ctx);
 }
 
@@ -3481,6 +3885,8 @@ int drbd_nl_resume_sync_doit(struct sk_buff *skb, struct genl_info *info)
 
 	if (!compat84_req(ctx)->reply_skb)
 		return 0;
+	if (!ctx->peer_device)
+		return compat84_pause_sync_unconnected(ctx, false);
 	return drbd_adm_resume_sync(ctx);
 }
 
@@ -3514,10 +3920,30 @@ int drbd_nl_outdate_doit(struct sk_buff *skb, struct genl_info *info)
 int drbd_nl_get_timeout_type_doit(struct sk_buff *skb, struct genl_info *info)
 {
 	struct drbd_adm_ctx *ctx = info->user_ptr[0];
+	struct drbd_device *device = ctx->device;
+	enum drbd_timeout_flag type = UT_DEFAULT;
 
 	if (!compat84_req(ctx)->reply_skb)
 		return 0;
-	return drbd_adm_get_timeout_type(ctx);
+	if (ctx->peer_device)
+		return drbd_adm_get_timeout_type(ctx);
+
+	/*
+	 * No peer device before the first connect: answer from what
+	 * adm_new_connection() will start it with, as 8.4 answered from
+	 * the device.
+	 */
+	if (get_ldev(device)) {
+		if (test_bit(LEGACY_84_MD, &device->flags) &&
+		    test_bit(__MDF_PEER_OUTDATED,
+			     &drbd_md_peer_84(&device->ldev->md)->flags))
+			type = UT_PEER_OUTDATED;
+		put_ldev(device);
+	}
+	if (type == UT_DEFAULT && test_bit(DEGR_WFC_T_84, &device->flags))
+		type = UT_DEGRADED;
+	ctx->result = ctx->d->put_timeout_type(ctx, type);
+	return 0;
 }
 
 int drbd_nl_down_doit(struct sk_buff *skb, struct genl_info *info)

@@ -168,6 +168,7 @@ void drbd_endio_write_sec_final(struct drbd_peer_request *peer_req)
 	struct drbd_device *device = peer_device->device;
 	struct drbd_connection *connection = peer_device->connection;
 	enum drbd_interval_type type;
+	bool disconnecting = false;
 	bool do_wake;
 
 	/* if this is a failed barrier request, disable use of barriers,
@@ -178,9 +179,8 @@ void drbd_endio_write_sec_final(struct drbd_peer_request *peer_req)
 		peer_req->flags = (peer_req->flags & ~EE_WAS_ERROR) | EE_RESUBMITTED;
 		peer_req->w.cb = w_e_reissue;
 		spin_unlock_irqrestore(&connection->peer_reqs_lock, flags);
+		/* Still counted in active_ee_cnt until the resubmitted write completes. */
 		drbd_queue_work(&connection->sender_work, &peer_req->w);
-		if (atomic_dec_and_test(&connection->active_ee_cnt))
-			wake_up(&connection->ee_wait);
 		return;
 	}
 
@@ -235,6 +235,8 @@ void drbd_endio_write_sec_final(struct drbd_peer_request *peer_req)
 	read_lock_irqsave(&connection->resource->state_rwlock, flags);
 	if (connection->cstate[NOW] == C_CONNECTED)
 		queue_work(connection->ack_sender, &connection->send_acks_work);
+	else
+		disconnecting = true;
 	read_unlock_irqrestore(&connection->resource->state_rwlock, flags);
 
 	if (type == INTERVAL_RESYNC_WRITE)
@@ -242,7 +244,8 @@ void drbd_endio_write_sec_final(struct drbd_peer_request *peer_req)
 	else
 		do_wake = atomic_dec_and_test(&connection->active_ee_cnt);
 
-	if (do_wake)
+	/* conn_disconnect() finishes this write while it waits for the others. */
+	if (do_wake || disconnecting)
 		wake_up(&connection->ee_wait);
 
 	put_ldev(device);
@@ -2189,12 +2192,16 @@ void drbd_resync_finished(struct drbd_peer_device *peer_device,
 				for (i = 0; i < ARRAY_SIZE(peer_device->history_uuids); i++)
 					peer_device->history_uuids[i] =
 						drbd_history_uuid(device, i);
+
+				drbd_uuid_adopt_deferred(peer_device);
 			} else {
 				if (!test_bit(UUIDS_RECEIVED, peer_device->flags))
 					drbd_err(peer_device, "BUG: uuids were not received!\n");
 
 				if (test_bit(UNSTABLE_RESYNC, peer_device->flags))
 					drbd_info(peer_device, "Peer was unstable during resync\n");
+
+				drbd_uuid_adopt_deferred(peer_device);
 			}
 		} else if (repl_state[NOW] == L_SYNC_SOURCE || repl_state[NOW] == L_PAUSED_SYNC_S) {
 			if (new_peer_disk_state != D_MASK)
@@ -3196,6 +3203,82 @@ void start_resync_timer_fn(struct timer_list *t)
 	drbd_peer_device_post_work(peer_device, RS_START);
 }
 
+/* Four network timeouts: the peer has answered our decision with its state by then */
+unsigned long drbd_wf_bitmap_t_timeout(struct drbd_connection *connection)
+{
+	struct drbd_net_conf *nc;
+	unsigned long timeout;
+
+	rcu_read_lock();
+	nc = rcu_dereference(connection->transport.net_conf);
+	timeout = 4 * nc->timeout * HZ / 10;
+	rcu_read_unlock();
+	return timeout;
+}
+
+void wf_bitmap_t_timer_fn(struct timer_list *t)
+{
+	struct drbd_peer_device *peer_device = timer_container_of(peer_device, t,
+			wf_bitmap_t_timer);
+	drbd_peer_device_post_work(peer_device, WF_BITMAP_T_CHECK);
+}
+
+/* Each side of an established connection can decide on a bitmap exchange on
+ * its own; if the peer decided otherwise, only a new handshake resolves it.
+ */
+/* An abandoned attempt must not keep the Outdated it set (sanitize_state()) */
+void drbd_abandon_wf_bitmap_t(struct drbd_connection *connection)
+{
+	struct drbd_peer_device *peer_device;
+	int vnr;
+
+	idr_for_each_entry(&connection->peer_devices, peer_device, vnr)
+		if (peer_device->repl_state[NOW] == L_WF_BITMAP_T)
+			clear_bit(RECONCILIATION_RESYNC, peer_device->flags);
+}
+
+static void check_wf_bitmap_t(struct drbd_peer_device *peer_device)
+{
+	struct drbd_connection *connection = peer_device->connection;
+	unsigned long timeout = drbd_wf_bitmap_t_timeout(connection);
+
+	if (!test_bit(WF_BITMAP_T_WATCHED, peer_device->flags) ||
+	    peer_device->repl_state[NOW] != L_WF_BITMAP_T ||
+	    time_before(jiffies, peer_device->wf_bitmap_t_since + timeout))
+		return;
+
+	if (peer_device->last_repl_state != L_ESTABLISHED &&
+	    peer_device->last_repl_state != L_WF_BITMAP_T) {
+		mod_timer(&peer_device->wf_bitmap_t_timer, jiffies + timeout);
+		return;
+	}
+
+	drbd_warn(peer_device, "No bitmap after %lus in WFBitMapT, peer is %s; reconnecting\n",
+		  timeout / HZ, drbd_repl_str(peer_device->last_repl_state));
+	drbd_abandon_wf_bitmap_t(connection);
+	change_cstate(connection, C_PROTOCOL_ERROR, CS_HARD);
+}
+
+/* The held-back state still conflicts, or the peer has moved on and gets it */
+static void resolve_repl_state_conflict(struct drbd_peer_device *peer_device)
+{
+	struct drbd_connection *connection = peer_device->connection;
+
+	if (connection->cstate[NOW] != C_CONNECTED)
+		return;
+
+	if (!repl_states_conflict(peer_device->repl_state[NOW], peer_device->last_repl_state)) {
+		drbd_send_current_state(peer_device);
+		return;
+	}
+
+	drbd_err(peer_device, "Not announcing %s, peer is %s as well; reconnecting\n",
+		 drbd_repl_str(peer_device->repl_state[NOW]),
+		 drbd_repl_str(peer_device->last_repl_state));
+	drbd_abandon_wf_bitmap_t(connection);
+	change_cstate(connection, C_PROTOCOL_ERROR, CS_HARD);
+}
+
 bool drbd_stable_sync_source_present(struct drbd_peer_device *except_peer_device, enum which_state which)
 {
 	struct drbd_device *device = except_peer_device->device;
@@ -3669,6 +3752,10 @@ static void do_peer_device_work(struct drbd_peer_device *peer_device, const unsi
 		handle_congestion(peer_device);
 	if (test_bit(SEND_RECONCILE_UUID, &todo))
 		send_reconcile_current_uuid(peer_device);
+	if (test_bit(WF_BITMAP_T_CHECK, &todo))
+		check_wf_bitmap_t(peer_device);
+	if (test_bit(REPL_STATE_CONFLICT, &todo))
+		resolve_repl_state_conflict(peer_device);
 }
 
 #define DRBD_DEVICE_WORK_MASK	\
@@ -3685,6 +3772,8 @@ static void do_peer_device_work(struct drbd_peer_device *peer_device, const unsi
 	|(1UL << RS_DONE)		\
 	|(1UL << HANDLE_CONGESTION)     \
 	|(1UL << SEND_RECONCILE_UUID)   \
+	|(1UL << WF_BITMAP_T_CHECK)	\
+	|(1UL << REPL_STATE_CONFLICT)	\
 	)
 
 static void __do_unqueued_peer_device_work(struct drbd_connection *connection)

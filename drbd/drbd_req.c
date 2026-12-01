@@ -112,7 +112,11 @@ static void queue_peer_ack_send(struct drbd_resource *resource,
 			continue;
 		}
 
-		if (req->net_rq_state[node_id] & RQ_NET_SENT)
+		/* The peer frees its peer requests when a connection ends, so
+		 * it expects a peer ack only for a request sent in this session.
+		 */
+		if (req->net_rq_state[node_id] & RQ_NET_SENT &&
+		    req->sent_session[node_id] == connection->session_nr)
 			peer_ack->pending_mask |= NODE_MASK(node_id);
 
 		peer_ack->queued_mask |= NODE_MASK(node_id);
@@ -181,10 +185,23 @@ static bool peer_ack_differs(struct drbd_request *req1, struct drbd_request *req
 	unsigned int max_node_id = req1->device->resource->max_node_id;
 	unsigned int node_id;
 
-	for (node_id = 0; node_id <= max_node_id; node_id++)
-		if ((req1->net_rq_state[node_id] & RQ_NET_OK) !=
-		    (req2->net_rq_state[node_id] & RQ_NET_OK))
+	for (node_id = 0; node_id <= max_node_id; node_id++) {
+		unsigned int s1 = req1->net_rq_state[node_id];
+		unsigned int s2 = req2->net_rq_state[node_id];
+
+		if ((s1 & RQ_NET_OK) != (s2 & RQ_NET_OK))
 			return true;
+
+		/* One peer ack stands for all requests it covers, and
+		 * queue_peer_ack_send() decides by the last one whether a peer
+		 * gets it. Requests sent to a peer in different sessions must
+		 * not share a peer ack: the peer may hold a peer request for
+		 * one of them only.
+		 */
+		if (s1 & s2 & RQ_NET_SENT &&
+		    req1->sent_session[node_id] != req2->sent_session[node_id])
+			return true;
+	}
 	return false;
 }
 
@@ -933,6 +950,25 @@ static bool drbd_sender_needs_master_bio(unsigned int net_rq_state)
 	return (net_rq_state & RQ_NET_QUEUED) && !(net_rq_state & RQ_NET_DONE);
 }
 
+/* Once nothing is in flight to the peer, start the resync for every L_AHEAD peer device */
+static void maybe_ahead_to_sync_source(struct drbd_connection *connection)
+{
+	struct drbd_peer_device *pd;
+	int vnr;
+
+	if (atomic_read(&connection->ap_in_flight) != 0)
+		return;
+
+	idr_for_each_entry(&connection->peer_devices, pd, vnr) {
+		if (pd->repl_state[NOW] != L_AHEAD)
+			continue;
+		if (test_and_set_bit(AHEAD_TO_SYNC_SOURCE, pd->flags))
+			continue; /* already done */
+		pd->start_resync_side = L_SYNC_SOURCE;
+		mod_timer(&pd->start_resync_timer, jiffies + HZ);
+	}
+}
+
 /* I'd like this to be the only place that manipulates
  * req->completion_ref and req->kref. */
 static void mod_rq_state(struct drbd_request *req, struct bio_and_error *m,
@@ -1079,9 +1115,12 @@ static void mod_rq_state(struct drbd_request *req, struct bio_and_error *m,
 		atomic_sub(req_payload_sectors(req), &connection->ap_in_flight);
 
 	if (!(old_net & RQ_NET_DONE) && (set & RQ_NET_DONE)) {
-		if (old_net & RQ_NET_SENT)
+		if (old_net & RQ_NET_SENT) {
 			atomic_sub(req_payload_sectors(req),
 					&peer_device->connection->ap_in_flight);
+			/* a write may overtake the last P_OUT_OF_SYNC */
+			maybe_ahead_to_sync_source(connection);
+		}
 		if (old_net & RQ_EXP_BARR_ACK)
 			++d_put;
 		ktime_get_accounting(req->net_done_kt[peer_device->node_id]);
@@ -1090,25 +1129,8 @@ static void mod_rq_state(struct drbd_request *req, struct bio_and_error *m,
 				  req, 0, RQ_NET_DONE);
 	}
 
-	if ((old_net & RQ_NET_PENDING_OOS) && (clear & RQ_NET_PENDING_OOS)) {
-		if (peer_device->repl_state[NOW] == L_AHEAD &&
-		    atomic_read(&peer_device->connection->ap_in_flight) == 0) {
-			struct drbd_peer_device *pd;
-			int vnr;
-			/* The first peer device to notice that it is time to
-			 * go Ahead -> SyncSource tries to trigger that
-			 * transition for *all* peer devices currently in
-			 * L_AHEAD for this connection. */
-			idr_for_each_entry(&peer_device->connection->peer_devices, pd, vnr) {
-				if (pd->repl_state[NOW] != L_AHEAD)
-					continue;
-				if (test_and_set_bit(AHEAD_TO_SYNC_SOURCE, pd->flags))
-					continue; /* already done */
-				pd->start_resync_side = L_SYNC_SOURCE;
-				mod_timer(&pd->start_resync_timer, jiffies + HZ);
-			}
-		}
-	}
+	if ((old_net & RQ_NET_PENDING_OOS) && (clear & RQ_NET_PENDING_OOS))
+		maybe_ahead_to_sync_source(connection);
 
 	/* potentially complete and destroy */
 	drbd_req_put_completion_ref(req, m, c_put);
@@ -1397,7 +1419,7 @@ void __req_mod(struct drbd_request *req, enum drbd_req_event what,
 		break;
 
 	case HANDED_OVER_TO_NETWORK:
-		/* assert something? */
+		req->sent_session[idx] = peer_device->connection->session_nr;
 		if (is_pending_write_protocol_A(req, idx))
 			/* this is what is dangerous about protocol A:
 			 * pretend it was successfully written on the peer. */
@@ -2554,8 +2576,6 @@ struct incoming_pending {
 	struct list_head more_incoming;
 	/* to be submitted after next AL-transaction commit */
 	struct list_head pending;
-	/* need cleanup */
-	struct list_head cleanup;
 };
 
 struct waiting_for_act_log {
@@ -2568,7 +2588,6 @@ static void ipb_init(struct incoming_pending *ipb)
 	INIT_LIST_HEAD(&ipb->incoming);
 	INIT_LIST_HEAD(&ipb->more_incoming);
 	INIT_LIST_HEAD(&ipb->pending);
-	INIT_LIST_HEAD(&ipb->cleanup);
 }
 
 static void wfa_init(struct waiting_for_act_log *wfa)
@@ -2672,11 +2691,6 @@ static bool prepare_al_transaction_nonblock(struct drbd_device *device,
 		goto out;
 
 	while ((peer_req = wfa_next_peer_request(wfa))) {
-		if (peer_req->peer_device->connection->cstate[NOW] < C_CONNECTED) {
-			list_move_tail(&peer_req->w.list, &wfa->peer_requests.cleanup);
-			made_progress = true;
-			continue;
-		}
 		err = drbd_al_begin_io_nonblock(device, &peer_req->i);
 		if (err) {
 			if (err != -ENOBUFS && drbd_ratelimit())
@@ -2838,9 +2852,6 @@ void do_submit(struct work_struct *ws)
 			if (!made_progress)
 				break;
 		}
-		if (!list_empty(&wfa.peer_requests.cleanup))
-			drbd_cleanup_peer_requests_wfa(device, &wfa.peer_requests.cleanup);
-
 		/* ldev_safe: queued requests acquired ldev in drbd_request_prepare() */
 		drbd_al_begin_io_commit(device);
 
