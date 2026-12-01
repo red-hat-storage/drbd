@@ -1289,7 +1289,7 @@ int drbd_send_peer_ack(struct drbd_connection *connection, u64 mask, u64 dagtag_
 int drbd_send_sync_param(struct drbd_peer_device *peer_device)
 {
 	struct p_rs_param_95 *p;
-	int size, err;
+	int size;
 	const int apv = peer_device->connection->agreed_pro_version;
 	enum drbd_packet cmd;
 	struct drbd_net_conf *nc;
@@ -1344,23 +1344,22 @@ int drbd_send_sync_param(struct drbd_peer_device *peer_device)
 		strscpy(p->csums_alg, nc->csums_alg);
 	rcu_read_unlock();
 
-	err = drbd_send_command(peer_device, cmd, DATA_STREAM);
+	return drbd_send_command(peer_device, cmd, DATA_STREAM);
+}
 
-	/* A peer with established replication adopts the verify-alg we
-	 * advertise, see receive_SyncParam(). Keep our record of the peer's
-	 * algorithm current. Must not be called with conf_update held.
-	 */
-	if (!err && apv >= 88 && peer_device->repl_state[NOW] != L_OFF) {
-		struct drbd_connection *connection = peer_device->connection;
+/* Call after drbd_send_sync_param() succeeded. A peer with established
+ * replication adopts the verify-alg we advertise, see receive_SyncParam().
+ */
+void drbd_record_peer_verify_alg(struct drbd_peer_device *peer_device)
+{
+	struct drbd_connection *connection = peer_device->connection;
 
-		mutex_lock(&connection->resource->conf_update);
-		nc = connection->transport.net_conf;
-		strscpy(connection->peer_verify_alg, nc->verify_alg,
+	lockdep_assert_held(&connection->resource->conf_update);
+	if (connection->agreed_pro_version >= 88 &&
+	    peer_device->repl_state[NOW] != L_OFF)
+		strscpy(connection->peer_verify_alg,
+			connection->transport.net_conf->verify_alg,
 			sizeof(connection->peer_verify_alg));
-		mutex_unlock(&connection->resource->conf_update);
-	}
-
-	return err;
 }
 
 int __drbd_send_protocol(struct drbd_connection *connection, enum drbd_packet cmd)
@@ -1809,6 +1808,13 @@ int conn_send_state(struct drbd_connection *connection, union drbd_state state)
  */
 int drbd_send_state(struct drbd_peer_device *peer_device, union drbd_state state)
 {
+	/* Announcing what the peer announced already cannot resolve; reconnect */
+	if (peer_device->connection->agreed_pro_version >= 110 &&
+	    repl_states_conflict(state.conn, READ_ONCE(peer_device->last_repl_state))) {
+		drbd_peer_device_post_work(peer_device, REPL_STATE_CONFLICT);
+		return -EPROTO;
+	}
+
 	peer_device->comm_state = state;
 	return send_state(peer_device->connection, peer_device->device->vnr, state);
 }
@@ -3862,6 +3868,47 @@ static void peer_ack_timer_fn(struct timer_list *t)
 	drbd_flush_peer_acks(resource);
 }
 
+/*
+ * The digest algorithms DRBD supports long-term for verify-alg, csums-alg and
+ * data-integrity-alg. Other algorithms still work, but are deprecated.
+ */
+static const char * const drbd_digest_algs[] = {
+	"crc32c", "crct10dif", "md5", "sha1", "sha256", "sha384", "sha512",
+};
+
+/**
+ * drbd_alloc_digest() - Allocate an unkeyed hash for verify, csums or integrity
+ * @connection: Connection the hash is used on, for log messages
+ * @name: Algorithm name, from the configuration or from the peer
+ * @option: Configuration option the name belongs to, for log messages
+ * @from_peer: Whether the name was received from the peer
+ *
+ * Returns the hash, ERR_PTR(-ENOKEY) for an algorithm that needs a key, or
+ * another ERR_PTR() if the algorithm is not available.
+ */
+struct crypto_shash *drbd_alloc_digest(struct drbd_connection *connection, const char *name,
+				       const char *option, bool from_peer)
+{
+	struct crypto_shash *tfm;
+
+	tfm = crypto_alloc_shash(name, 0, 0);
+	if (IS_ERR(tfm))
+		return tfm;
+
+	/* Without a key, every operation of a keyed hash fails. */
+	if (crypto_shash_get_flags(tfm) & CRYPTO_TFM_NEED_KEY) {
+		crypto_free_shash(tfm);
+		return ERR_PTR(-ENOKEY);
+	}
+
+	if (match_string(drbd_digest_algs, ARRAY_SIZE(drbd_digest_algs), name) < 0)
+		drbd_warn(connection,
+			  "%s '%s'%s is deprecated and support for it will be removed; if you need it, please report to drbd-dev@lists.linux.dev\n",
+			  option, name, from_peer ? " (requested by peer)" : "");
+
+	return tfm;
+}
+
 void conn_free_crypto(struct drbd_connection *connection)
 {
 	crypto_free_shash(connection->csums_tfm);
@@ -4139,8 +4186,9 @@ struct drbd_connection *drbd_create_connection(struct drbd_resource *resource,
 	connection->after_reconciliation.lost_node_id = -1;
 	connection->reconcile_handshake.lost_node_id = -1;
 	connection->reconcile_handshake.sent_lost_node = false;
+	connection->reconcile_decided.lost_node_id = -1;
 
-	connection->reassemble_buffer.buffer = connection->reassemble_buffer_bytes.bytes;
+	connection->reassemble_buffer.buffer = (u8 *)&connection->reassemble_buffer_bytes;
 
 	INIT_LIST_HEAD(&connection->transport.paths);
 	connection->transport.log_prefix = resource->name;
@@ -4330,6 +4378,7 @@ struct drbd_peer_device *create_peer_device(struct drbd_device *device, struct d
 	}
 
 	timer_setup(&peer_device->start_resync_timer, start_resync_timer_fn, 0);
+	timer_setup(&peer_device->wf_bitmap_t_timer, wf_bitmap_t_timer_fn, 0);
 
 	INIT_LIST_HEAD(&peer_device->resync_work.list);
 	peer_device->resync_work.cb  = w_resync_timer;
@@ -4606,8 +4655,9 @@ enum drbd_ret_code drbd_create_device(struct drbd_adm_ctx *adm_ctx, unsigned int
 		connection = peer_device->connection;
 		peer_device->node_id = connection->peer_node_id;
 
-		if (connection->cstate[NOW] >= C_CONNECTED)
-			drbd_connected(peer_device);
+		if (connection->cstate[NOW] >= C_CONNECTED &&
+		    !drbd_connected(peer_device))
+			drbd_record_peer_verify_alg(peer_device);
 	}
 
 	drbd_debugfs_device_add(device);
@@ -5928,7 +5978,13 @@ static void drbd_propagate_uuids(struct drbd_device *device, u64 nodes)
 	rcu_read_unlock();
 }
 
-void drbd_uuid_received_new_current(struct drbd_peer_device *from_pd, u64 val, u64 weak_nodes)
+/* @previous is the current UUID the primary reported before @val.  A resync
+ * target keeps @val for the resync end only if @previous is what its sync
+ * source holds: only then does the source's data plus the primary's writes
+ * since the announcement make up @val.
+ */
+void drbd_uuid_received_new_current(struct drbd_peer_device *from_pd, u64 val,
+				    u64 previous, u64 weak_nodes)
 {
 	struct drbd_device *device = from_pd->device;
 	u64 dagtag = atomic64_read(&from_pd->connection->last_dagtag_sector);
@@ -5941,10 +5997,22 @@ void drbd_uuid_received_new_current(struct drbd_peer_device *from_pd, u64 val, u
 
 	rcu_read_lock();
 	for_each_peer_device_rcu(peer_device, device) {
-		if (peer_device->repl_state[NOW] == L_SYNC_TARGET ||
-		    peer_device->repl_state[NOW] == L_BEHIND      ||
-		    peer_device->repl_state[NOW] == L_PAUSED_SYNC_T) {
-			peer_device->current_uuid = val;
+		if (repl_defers_current_uuid(peer_device->repl_state[NOW])) {
+			unsigned int period = READ_ONCE(peer_device->deferral_period);
+			u64 prev = previous & ~UUID_PRIMARY;
+
+			if (prev && prev == (peer_device->current_uuid & ~UUID_PRIMARY)) {
+				peer_device->deferred_base_uuid = peer_device->current_uuid;
+				peer_device->deferred_period = period;
+				peer_device->deferred_current_uuid = val;
+				peer_device->deferred_weak_nodes = weak_nodes;
+			} else if (prev && peer_device->deferred_period == period &&
+				   prev == (peer_device->deferred_current_uuid & ~UUID_PRIMARY)) {
+				peer_device->deferred_current_uuid = val;
+				peer_device->deferred_weak_nodes = weak_nodes;
+			} else {
+				peer_device->deferred_current_uuid = 0;
+			}
 			set_current = false;
 		}
 		if (peer_device->repl_state[NOW] == L_WF_BITMAP_S ||
@@ -5959,7 +6027,7 @@ void drbd_uuid_received_new_current(struct drbd_peer_device *from_pd, u64 val, u
 	rcu_read_unlock();
 
 	/* Cleared above when we are a resync target: the UUID is now recorded
-	 * in the sync source's peer-device and adopted at resync end.
+	 * as deferred for the sync source and adopted at resync end.
 	 */
 	if (!set_current)
 		drbd_warn(from_pd, "received new current UUID: %016llX weak_nodes=%016llX (deferred to resync end)\n",
@@ -6179,6 +6247,68 @@ u64 drbd_uuid_resync_finished(struct drbd_peer_device *peer_device)
 	spin_unlock_irqrestore(&device->ldev->md.uuid_lock, flags);
 
 	return newer;
+}
+
+/*
+ * Adopt the new current UUID a primary announced while we were resync target
+ * of @peer_device, deferred by drbd_uuid_received_new_current().  The resync
+ * completed, so we hold the sync source's data.  A write the primary sent us
+ * after the announcement is either on the sync source as well, or we refused
+ * it and the primary still holds it.  That holds at an unstable resync end as
+ * well, where the disk stays Inconsistent: without adopting it there, we would
+ * return to the primary at the predecessor UUID, and the primary would not
+ * accept us.
+ *
+ * Do not adopt it when blocks are still out of sync with the sync source, or
+ * when the sync source moved on to a different generation since the
+ * announcement; that generation is not known to descend from it.  Do not adopt
+ * it either when it was deferred before this node last became resync target
+ * or Behind towards @peer_device: writes of that generation may be missing.
+ *
+ * Called with uuid_sem held for writing.
+ */
+void drbd_uuid_adopt_deferred(struct drbd_peer_device *peer_device)
+{
+	struct drbd_device *device = peer_device->device;
+	bool complete = drbd_bm_total_weight(peer_device) == 0;
+	u64 val, base, source, weak, old_current = 0;
+	unsigned long flags;
+	bool adopt;
+
+	spin_lock_irqsave(&device->ldev->md.uuid_lock, flags);
+	val = peer_device->deferred_current_uuid & ~UUID_PRIMARY;
+	base = peer_device->deferred_base_uuid & ~UUID_PRIMARY;
+	source = peer_device->current_uuid & ~UUID_PRIMARY;
+	peer_device->deferred_current_uuid = 0;
+
+	adopt = val && peer_device->deferred_period == peer_device->deferral_period &&
+		(source == val || source == base) &&
+		(drbd_current_uuid(device) & ~UUID_PRIMARY) != val && complete;
+	if (adopt) {
+		old_current = device->ldev->md.current_uuid;
+		/* The sync source holds our data as of now, at its own UUID. */
+		if (source != val)
+			__set_bitmap_slots(device, peer_device->current_uuid,
+					   NODE_MASK(peer_device->node_id));
+		/* The nodes the primary did not reach stay at the UUID we leave.
+		 * A node lost since then holds @val and keeps a free slot.
+		 */
+		weak = peer_device->deferred_weak_nodes & ~NODE_MASK(peer_device->node_id);
+		__set_bitmap_slots(device, old_current, weak & ~__test_bitmap_slots(device));
+		__drbd_uuid_set_current(device, val);
+		_drbd_uuid_push_history(device, old_current);
+	}
+	spin_unlock_irqrestore(&device->ldev->md.uuid_lock, flags);
+
+	if (adopt) {
+		drbd_info(peer_device, "adopting deferred new current UUID %016llX (was %016llX)\n",
+			  val, old_current);
+		/* No state change sends UUIDs to the sync source at a resync end. */
+		drbd_propagate_uuids(device, ~0ULL);
+	} else if (val && source != val && source != base) {
+		drbd_info(peer_device, "dropping deferred new current UUID %016llX, sync source moved on to %016llX\n",
+			  val, source);
+	}
 }
 
 bool drbd_uuid_set_exposed(struct drbd_device *device, u64 val, bool log)

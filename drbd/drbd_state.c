@@ -2788,6 +2788,7 @@ stay_negotiating:
 			     peer_disk_state[NEW] <= D_FAILED)) {
 				repl_state[NEW] = L_ESTABLISHED;
 				clear_bit(RECONCILIATION_RESYNC, peer_device->flags);
+				clear_bit(RECONCILE_UNSTABLE_TARGET, peer_device->flags);
 				peer_device->resync_active[NEW] = false;
 			}
 
@@ -3735,8 +3736,16 @@ static unsigned int finish_state_change(struct drbd_resource *resource, const ch
 				clear_bit(B_RS_H_DONE, peer_device->flags);
 
 			if (peer_device->repl_state[OLD] != L_WF_BITMAP_T &&
-					peer_device->repl_state[NEW] == L_WF_BITMAP_T)
+					peer_device->repl_state[NEW] == L_WF_BITMAP_T) {
 				clear_bit(B_RS_H_DONE, peer_device->flags);
+				if (test_bit(WF_BITMAP_T_WATCHED, peer_device->flags)) {
+					peer_device->wf_bitmap_t_since = jiffies;
+					mod_timer(&peer_device->wf_bitmap_t_timer,
+						  jiffies + drbd_wf_bitmap_t_timeout(connection));
+				}
+			}
+			if (peer_device->repl_state[NEW] != L_WF_BITMAP_T)
+				clear_bit(WF_BITMAP_T_WATCHED, peer_device->flags);
 
 			if (!is_sync_state(peer_device, NOW) &&
 			    is_sync_state(peer_device, NEW)) {
@@ -3878,7 +3887,12 @@ static unsigned int finish_state_change(struct drbd_resource *resource, const ch
 			}
 
 
+			if (!repl_defers_current_uuid(repl_state[OLD]) &&
+			    repl_defers_current_uuid(repl_state[NEW]))
+				peer_device->deferral_period++;
+
 			if (repl_state[OLD] > L_ESTABLISHED && repl_state[NEW] <= L_ESTABLISHED) {
+				clear_bit(RECONCILE_UNSTABLE_TARGET, peer_device->flags);
 				if (test_and_clear_bit(RECONCILIATION_RESYNC, peer_device->flags))
 					reconciliation_resync_done = true;
 				/* dagtag sender as reconcile target: it must receive the
@@ -4157,8 +4171,10 @@ static unsigned int finish_state_change(struct drbd_resource *resource, const ch
 		/* remember last connect time so request_timer_fn() won't
 		 * kill newly established sessions while we are still trying to thaw
 		 * previously frozen IO */
-		if (cstate[OLD] < C_CONNECTED && cstate[NEW] == C_CONNECTED)
+		if (cstate[OLD] < C_CONNECTED && cstate[NEW] == C_CONNECTED) {
 			connection->last_reconnect_jif = jiffies;
+			connection->session_nr++;
+		}
 
 		/* A dry run that got this far had no resync handshake to
 		 * report on (a diskless side or no volumes); the connection is
@@ -5071,6 +5087,7 @@ static int w_after_state_change(struct drbd_work *w, int unused)
 			union drbd_state new_state =
 				state_change_word(state_change, n_device, n_connection, NEW);
 			bool send_uuids = false, send_state = false;
+			bool cancelled_leg;
 
 			/* Send UUIDs again if they changed while establishing the connection */
 			if (repl_state[OLD] == L_OFF && repl_state[NEW] > L_OFF &&
@@ -5310,9 +5327,14 @@ static int w_after_state_change(struct drbd_work *w, int unused)
 			if (send_state && cstate[NEW] == C_CONNECTED)
 				drbd_send_state(peer_device, new_state);
 
+			/* A paused leg that ended without resync may still hold bits */
+			cancelled_leg = repl_state[OLD] == L_PAUSED_SYNC_T &&
+				repl_state[NEW] == L_ESTABLISHED &&
+				(drbd_bm_total_weight(peer_device) || peer_device->dirty_bits);
 			if (((!device_stable[OLD] && device_stable[NEW]) ||
 			     (resync_target[OLD] && !resync_target[NEW] && device_stable[NEW])) &&
-			    !(repl_state[OLD] == L_SYNC_TARGET || repl_state[OLD] == L_PAUSED_SYNC_T) &&
+			    (cancelled_leg || !(repl_state[OLD] == L_SYNC_TARGET ||
+						repl_state[OLD] == L_PAUSED_SYNC_T)) &&
 			    !(peer_role[OLD] == R_PRIMARY) && disk_state[NEW] >= D_OUTDATED &&
 			    repl_state[NEW] >= L_ESTABLISHED &&
 			    get_ldev(device)) {

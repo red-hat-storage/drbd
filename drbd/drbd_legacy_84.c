@@ -73,10 +73,17 @@ static int seq_print_device_proc_drbd(struct seq_file *m, struct drbd_device *de
 
 atomic_t nr_drbd8_devices;
 
-void drbd_md_decode_84(struct meta_data_on_disk_84 *on_disk, struct drbd_md *md)
+/*
+ * 8.4 meta-data has one peer slot and no node ids. Before the first connect
+ * (my_node_id == -1) decode it into slot 0; drbd_setup_node_ids_84() moves
+ * it to the peer's slot. Once the node ids are set, decode it there right
+ * away, where drbd_md_peer_84() finds it once attach has set md->node_id.
+ */
+void drbd_md_decode_84(struct meta_data_on_disk_84 *on_disk, struct drbd_md *md,
+		       int my_node_id)
 {
 	struct drbd_peer_md *peer_md;
-	const int peer_node_id = 0; /* setup_node_ids_84() moves it later */
+	const int peer_node_id = my_node_id == 0 ? 1 : 0;
 	u32 on_disk_flags;
 	unsigned long flags;
 	int i;
@@ -123,15 +130,14 @@ void drbd_md_decode_84(struct meta_data_on_disk_84 *on_disk, struct drbd_md *md)
 	drbd_set_peer_bitmap_uuid(peer_md, be64_to_cpu(on_disk->uuid[UI_BITMAP]), 0);
 
 
-	for (i = UI_HISTORY_START; i < UI_HISTORY_END; i++)
-		md->history_uuids[i - UI_HISTORY_START] = be64_to_cpu(on_disk->uuid[i]);
+	for (i = 0; i < HISTORY_UUIDS_V08; i++)
+		md->history_uuids[i] = be64_to_cpu(on_disk->uuid[UI_HISTORY_START + i]);
 }
 
 void drbd_md_encode_84(struct drbd_device *device, struct meta_data_on_disk_84 *buffer)
 {
 	struct drbd_md *md = &device->ldev->md;
-	int peer_node_id = !md->node_id;
-	struct drbd_peer_md *peer_md = &md->peers[peer_node_id];
+	struct drbd_peer_md *peer_md = drbd_md_peer_84(md);
 	u32 flags = (md->flags & MDF_84_MASK) | (peer_md->flags & MDF_84_PEER_MASK);
 	int i;
 
@@ -144,8 +150,8 @@ void drbd_md_encode_84(struct drbd_device *device, struct meta_data_on_disk_84 *
 	buffer->device_uuid = cpu_to_be64(md->device_uuid);
 	buffer->uuid[UI_CURRENT] = cpu_to_be64(md->current_uuid);
 	buffer->uuid[UI_BITMAP] = cpu_to_be64(peer_md->bitmap_uuid);
-	for (i = UI_HISTORY_START; i < UI_HISTORY_END; i++)
-		buffer->uuid[i] = cpu_to_be64(md->history_uuids[i - UI_HISTORY_START]);
+	for (i = 0; i < HISTORY_UUIDS_V08; i++)
+		buffer->uuid[UI_HISTORY_START + i] = cpu_to_be64(md->history_uuids[i]);
 	buffer->reserved_u64_1 = 0;
 	buffer->flags = cpu_to_be32(flags);
 	buffer->magic = cpu_to_be32(DRBD_MD_MAGIC_84_UNCLEAN);
@@ -206,14 +212,15 @@ int drbd_setup_node_ids_84(struct drbd_connection *connection, struct drbd_path 
 		peer_device = list_first_entry_or_null(&device->peer_devices,
 						       struct drbd_peer_device, peer_devices);
 		peer_device->node_id = peer_node_id;
-		peer_device->bitmap_index = 0;
 
+		/* A diskless device gets its bitmap index at attach. */
 		if (get_ldev(device)) {
 			const struct drbd_peer_md clear = { .bitmap_index = -1 };
 			struct drbd_md *md = &device->ldev->md;
 			struct drbd_peer_md *to = &md->peers[peer_node_id];
 			int i;
 
+			peer_device->bitmap_index = 0;
 			md->node_id = my_node_id;
 
 			for (i = 0; i < DRBD_NODE_ID_MAX; i++) {

@@ -269,7 +269,7 @@ static void conn_disconnect(struct drbd_connection *connection);
 
 static enum finish_epoch drbd_may_finish_epoch(struct drbd_connection *, struct drbd_epoch *, enum epoch_event);
 static int e_end_block(struct drbd_work *, int);
-static void cleanup_unacked_peer_requests(struct drbd_connection *connection);
+static void cleanup_unacked_peer_requests(struct drbd_connection *connection, bool completed_only);
 static void cleanup_peer_ack_list(struct drbd_connection *connection);
 static u64 node_ids_to_bitmap(struct drbd_device *device, u64 node_ids);
 static void process_twopc(struct drbd_connection *, struct twopc_reply *, struct packet_info *, unsigned long);
@@ -389,20 +389,8 @@ __drbd_alloc_pages(struct drbd_connection *connection, gfp_t gfp_mask, int order
 	return page;
 }
 
-/**
- * drbd_alloc_pages() - Returns a page, which might be a single or compound page
- * @transport:	DRBD transport
- * @gfp_mask:	how to allocate and whether to loop until we succeed
- * @size:	Desired size, gets rounded down to the closest power of two
- *
- * Allocates a page from the kernel or from the private mempool. When this
- * allocation exceeds the max_buffers setting, throttle the allocation via
- * schedule_timeout.
- *
- * We do not use max-buffers as a hard limit, because it could lead to
- * congestion and, further, to a distributed deadlock during online-verify or
- * (checksum-based) resync, if the max-buffers, socket buffer sizes, and
- * resync-rate settings are mis-configured.
+/* drbd_alloc_pages(), with the max-buffers throttling optional: the resync
+ * read path allocates without it, as it may run on the conflict submitter.
  */
 static struct page *alloc_pages_throttled(struct drbd_connection *connection, gfp_t gfp_mask,
 					  unsigned int size, bool throttle)
@@ -420,6 +408,21 @@ static struct page *alloc_pages_throttled(struct drbd_connection *connection, gf
 	return page;
 }
 
+/**
+ * drbd_alloc_pages() - Returns a page, which might be a single or compound page
+ * @transport:	DRBD transport
+ * @gfp_mask:	how to allocate and whether to loop until we succeed
+ * @size:	Desired size, gets rounded down to the closest power of two
+ *
+ * Allocates a page from the kernel or from the private mempool. When this
+ * allocation exceeds the max_buffers setting, throttle the allocation via
+ * schedule_timeout.
+ *
+ * We do not use max-buffers as a hard limit, because it could lead to
+ * congestion and, further, to a distributed deadlock during online-verify or
+ * (checksum-based) resync, if the max-buffers, socket buffer sizes, and
+ * resync-rate settings are mis-configured.
+ */
 struct page *drbd_alloc_pages(struct drbd_transport *transport, gfp_t gfp_mask, unsigned int size)
 {
 	struct drbd_connection *connection =
@@ -871,6 +874,7 @@ int drbd_connected(struct drbd_peer_device *peer_device)
 	}
 
 	clear_bit(USE_DEGR_WFC_T, peer_device->flags);
+	clear_bit(DEGR_WFC_T_84, &device->flags);
 	clear_bit(RESIZE_PENDING, peer_device->flags);
 	mod_timer(&device->request_timer, jiffies + HZ); /* just start it here. */
 	return err;
@@ -1282,6 +1286,24 @@ static void conn_mint_before_handshake(struct drbd_connection *connection, long 
 	rcu_read_unlock();
 }
 
+static bool primary_loss_cleanup_pending(struct drbd_connection *self)
+{
+	struct drbd_connection *connection;
+	bool pending = false;
+
+	rcu_read_lock();
+	for_each_connection_rcu(connection, self->resource) {
+		if (connection != self &&
+		    test_bit(NOTIFY_PEERS_LOST_PRIMARY, &connection->flags)) {
+			pending = true;
+			break;
+		}
+	}
+	rcu_read_unlock();
+
+	return pending;
+}
+
 /*
  * Returns true if we have a valid connection.
  */
@@ -1441,6 +1463,15 @@ start:
 		atomic_set(&connection->ap_in_flight, 0);
 	}
 	clear_bit(DAGTAG_STREAM_GONE, &connection->flags);
+
+	/* A connection that lost a Primary may still write peer writes, and sets
+	 * their out-of-sync bits after that. The handshake needs both.
+	 */
+	wait_event(resource->state_wait,
+		   !primary_loss_cleanup_pending(connection) ||
+		   connection->cstate[NOW] != C_CONNECTING);
+	if (connection->cstate[NOW] != C_CONNECTING)
+		goto retry;
 
 	/* The last point before both the UUID exchange and arm_connect_timer():
 	 * conn_connect2() sends the UUIDs, and on every path but the pre-110 one
@@ -2092,7 +2123,7 @@ int drbd_issue_discard_or_zero_out(struct drbd_device *device, sector_t start, u
 	return err != 0;
 }
 
-static bool can_do_reliable_discards(struct drbd_device *device)
+bool can_do_reliable_discards(struct drbd_device *device)
 {
 	struct drbd_disk_conf *dc;
 	bool can_do;
@@ -2312,17 +2343,9 @@ int w_e_reissue(struct drbd_work *w, int cancel)
 		/* keep worker happy and connection up */
 		return 0;
 
-	case -ENOSPC:
-		/* no other error expected, but anyways: */
 	default:
-		/* forget the object,
-		 * and cause a "Network failure" */
-		drbd_remove_peer_req_interval(peer_req);
-		drbd_al_complete_io(device, &peer_req->i);
-		drbd_may_finish_epoch(connection, peer_req->epoch, EV_PUT | EV_CLEANUP);
-		drbd_free_peer_req(peer_req);
-		drbd_err(device, "submit failed, triggering re-connect\n");
-		return err;
+		drbd_cleanup_after_failed_submit_peer_write(peer_req);
+		return 0;
 	}
 }
 
@@ -2801,9 +2824,14 @@ static void update_peers_for_interval(struct drbd_peer_device *peer_device,
 	u64 mask = NODE_MASK(peer_device->node_id), im;
 	struct drbd_peer_device *p;
 	sector_t sector_end = interval->sector + (interval->size >> SECTOR_SHIFT);
+	/* peer-device-options --bitmap=no may drop the slot after this work was queued */
+	int bitmap_index = READ_ONCE(peer_device->bitmap_index);
+
+	if (bitmap_index == -1)
+		return;
 
 	/* Only send P_PEERS_IN_SYNC if we are actually in sync with this peer. */
-	if (drbd_bm_count_bits(device, peer_device->bitmap_index,
+	if (drbd_bm_count_bits(device, bitmap_index,
 				bm_sect_to_bit(bm, interval->sector),
 				bm_sect_to_bit(bm, sector_end - 1)))
 		return;
@@ -4436,59 +4464,22 @@ static void submit_peer_request_activity_log(struct drbd_peer_request *peer_req)
 		drbd_cleanup_after_failed_submit_peer_write(peer_req);
 }
 
-/* Give up on a peer write that was held waiting for conflicts to resolve.
- * Mirrors the cleanup done in receive_Data()'s out_del_list path, but also
- * removes the interval (which was already inserted into the tree) and wakes
- * conn_disconnect(), which may be waiting for active_ee_cnt to reach zero.
- */
-static void cleanup_canceled_peer_write(struct drbd_peer_request *peer_req)
-{
-	struct drbd_peer_device *peer_device = peer_req->peer_device;
-	struct drbd_device *device = peer_device->device;
-	struct drbd_connection *connection = peer_device->connection;
-
-	drbd_remove_peer_req_interval(peer_req);
-
-	spin_lock_irq(&connection->peer_reqs_lock);
-	peer_req->flags &= ~EE_ON_RECV_ORDER;
-	list_del(&peer_req->recv_order);
-	spin_unlock_irq(&connection->peer_reqs_lock);
-
-	if (peer_req->flags & EE_IN_ACTLOG)
-		drbd_al_complete_io(device, &peer_req->i);
-	else
-		atomic_sub(interval_to_al_extents(&peer_req->i), &device->wait_for_actlog_ecnt);
-
-	if (peer_req->flags & EE_SEND_WRITE_ACK)
-		dec_unacked(peer_device);
-	drbd_may_finish_epoch(connection, peer_req->epoch, EV_PUT + EV_CLEANUP);
-	put_ldev(device);
-	drbd_free_peer_req(peer_req);
-
-	if (atomic_dec_and_test(&connection->active_ee_cnt))
-		wake_up(&connection->ee_wait);
-}
-
 void drbd_conflict_submit_peer_write(struct drbd_peer_request *peer_req)
 {
 	struct drbd_peer_device *peer_device = peer_req->peer_device;
 	struct drbd_device *device = peer_device->device;
 	bool conflict = false;
-	bool canceled;
 
 	spin_lock_irq(&device->interval_lock);
 	clear_bit(INTERVAL_SUBMIT_CONFLICT_QUEUED, &peer_req->i.flags);
-	canceled = test_bit(INTERVAL_CANCELED, &peer_req->i.flags);
 	conflict = drbd_find_conflict(device, &peer_req->i, 0);
 	if (conflict)
 		drbd_rs_depth_exempt(device, &peer_req->i);
-	else if (!canceled)
+	else
 		set_bit(INTERVAL_SUBMITTED, &peer_req->i.flags);
 	spin_unlock_irq(&device->interval_lock);
 
-	if (canceled)
-		cleanup_canceled_peer_write(peer_req);
-	else if (!conflict)
+	if (!conflict)
 		submit_peer_request_activity_log(peer_req);
 }
 
@@ -4915,44 +4906,14 @@ void drbd_cleanup_after_failed_submit_peer_write(struct drbd_peer_request *peer_
 
 	drbd_remove_peer_req_interval(peer_req);
 
+	if (peer_req->flags & EE_SEND_WRITE_ACK)
+		dec_unacked(peer_device);
 	drbd_may_finish_epoch(connection, peer_req->epoch, EV_PUT + EV_CLEANUP);
 	put_ldev(device);
 	drbd_free_peer_req(peer_req);
-	change_cstate(connection, C_PROTOCOL_ERROR, CS_HARD);
-}
-
-/* Possibly "cancel" and forget about all peer_requests that had still been
- * waiting for the activity log (wfa) when the connection to their peer failed,
- * and pretend we never received them.
- */
-void drbd_cleanup_peer_requests_wfa(struct drbd_device *device, struct list_head *cleanup)
-{
-	struct drbd_connection *connection;
-	struct drbd_peer_request *peer_req, *pr_tmp;
-
-	write_lock_irq(&device->resource->state_rwlock);
-	list_for_each_entry(peer_req, cleanup, w.list) {
-		atomic_dec(&peer_req->peer_device->connection->active_ee_cnt);
-		drbd_remove_peer_req_interval(peer_req);
-	}
-	write_unlock_irq(&device->resource->state_rwlock);
-
-	list_for_each_entry_safe(peer_req, pr_tmp, cleanup, w.list) {
-		atomic_sub(interval_to_al_extents(&peer_req->i), &device->wait_for_actlog_ecnt);
-		atomic_dec(&device->wait_for_actlog);
-		if (peer_req->flags & EE_SEND_WRITE_ACK)
-			dec_unacked(peer_req->peer_device);
-		list_del_init(&peer_req->w.list);
-		drbd_may_finish_epoch(peer_req->peer_device->connection, peer_req->epoch, EV_PUT | EV_CLEANUP);
-		drbd_free_peer_req(peer_req);
-		put_ldev(device);
-	}
-	/*
-	 * We changed (likely: cleared) active_ee_cnt for "at least one" connection.
-	 * We should wake potential waiters, just in case.
-	 */
-	for_each_connection(connection, device->resource)
+	if (atomic_dec_and_test(&connection->active_ee_cnt))
 		wake_up(&connection->ee_wait);
+	change_cstate(connection, C_PROTOCOL_ERROR, CS_HARD);
 }
 
 /* We may throttle resync, if the lower device seems to be busy,
@@ -6958,7 +6919,7 @@ static enum sync_strategy drbd_disk_states_target_strategy(
 static bool primary_neighbor_decides(struct drbd_peer_device *peer_device,
 				     bool connecting, enum sync_strategy *strategy)
 {
-	bool we_stable = peer_device->comm_uuid_flags & UUID_FLAG_STABLE;
+	bool self_stable = peer_device->comm_uuid_flags & UUID_FLAG_STABLE;
 	bool peer_stable = peer_device->uuid_flags & UUID_FLAG_STABLE;
 
 	/*
@@ -6967,10 +6928,60 @@ static bool primary_neighbor_decides(struct drbd_peer_device *peer_device,
 	 */
 	if (peer_device->connection->agreed_pro_version < 125)
 		return false;
-	if (!connecting || we_stable == peer_stable)
+	if (!connecting || self_stable == peer_stable)
 		return false;
 
-	*strategy = we_stable ? SYNC_TARGET_USE_BITMAP : SYNC_SOURCE_USE_BITMAP;
+	*strategy = self_stable ? SYNC_TARGET_USE_BITMAP : SYNC_SOURCE_USE_BITMAP;
+	return true;
+}
+
+/*
+ * The data of an UpToDate primary is the reference, and a primary refuses to
+ * become sync target ("I shall become SyncTarget, but I am primary!"). Out-of-sync
+ * bits a secondary holds toward the primary mark blocks where the secondary may
+ * differ, and the primary's copy of those blocks is the one to keep. That is true
+ * whichever side holds the bits and whether the secondary is UpToDate or
+ * Outdated, so this rule comes before the holder's disk-state requirements: an
+ * Outdated holder would otherwise get NO_SYNC, be lifted to UpToDate next to
+ * the primary, and keep the blocks its bits mark.
+ *
+ * Only at the connect handshake. Both sides must reach mirrored decisions, so
+ * both must see the same two roles: their own, and the one the peer sent with
+ * its state, in the same P_STATE as its disk state. On an established
+ * connection that does not hold: the after-unstable re-handshake
+ * (drbd_resync()) can run on a node before it has applied its peer's
+ * promotion, and the two sides would pick roles that do not mirror.
+ *
+ * Only toward an Outdated or UpToDate secondary. A Consistent secondary may
+ * have come back from a reboot without knowing whether it is current, and
+ * toward such a peer at an equal current UUID receive_state() refuses to thaw
+ * a suspended primary and mints a new data generation instead ("can not thaw
+ * IO with an only Consistent peer"). A reconcile resync would bypass that.
+ *
+ * A peer without DRBD_FF_RECONCILE_PRIMARY applies the other rules only, so
+ * this one must not apply toward it.
+ */
+static bool primary_decides(struct drbd_peer_device *peer_device, bool connecting,
+			    enum drbd_role peer_role,
+			    enum drbd_disk_state disk_state, enum drbd_disk_state peer_disk_state,
+			    enum sync_strategy *strategy)
+{
+	bool self_primary = peer_device->device->resource->role[NOW] == R_PRIMARY;
+	bool peer_primary = peer_role == R_PRIMARY;
+	enum drbd_disk_state primary_disk_state, other_disk_state;
+
+	if (!(peer_device->connection->agreed_features & DRBD_FF_RECONCILE_PRIMARY))
+		return false;
+	if (!connecting || self_primary == peer_primary)
+		return false;
+
+	primary_disk_state = self_primary ? disk_state : peer_disk_state;
+	other_disk_state = self_primary ? peer_disk_state : disk_state;
+	if (primary_disk_state != D_UP_TO_DATE ||
+	    (other_disk_state != D_OUTDATED && other_disk_state != D_UP_TO_DATE))
+		return false;
+
+	*strategy = self_primary ? SYNC_SOURCE_USE_BITMAP : SYNC_TARGET_USE_BITMAP;
 	return true;
 }
 
@@ -7008,6 +7019,11 @@ static bool primary_neighbor_decides(struct drbd_peer_device *peer_device,
  *         no stronger signal owns it     (crashed primary / lost quorum)
  *
  *     direction:
+ *         one of the two is an UpToDate primary -> it is the source
+ *                                   (primary_decides(), DRBD_FF_RECONCILE_PRIMARY,
+ *                                   connect only, the other side D_OUTDATED or
+ *                                   D_UP_TO_DATE, ahead of the holder's
+ *                                   disk-state requirements above)
  *         one of the two has a primary neighbor -> it is the source
  *                                   (primary_neighbor_decides(), connect only,
  *                                   both sides D_UP_TO_DATE)
@@ -7021,6 +7037,7 @@ static bool primary_neighbor_decides(struct drbd_peer_device *peer_device,
  * resync direction; it only rescues the would-be NO_SYNC-drops-bits case.
  */
 static bool reconcile_equal_uuid_bitmap_strategy(struct drbd_peer_device *peer_device,
+						enum drbd_role peer_role,
 						enum drbd_disk_state disk_state,
 						enum drbd_disk_state peer_disk_state,
 						enum sync_strategy *strategy,
@@ -7031,7 +7048,7 @@ static bool reconcile_equal_uuid_bitmap_strategy(struct drbd_peer_device *peer_d
 	const int node_id = device->resource->res_opts.node_id;
 	bool by_provenance = connection->agreed_pro_version >= 125;
 	bool connecting = connection->cstate[NOW] == C_CONNECTING;
-	bool we_hold, peer_holds;
+	bool self_holds, peer_holds;
 	u64 local_uuid_flags;
 
 	if (*strategy != NO_SYNC)
@@ -7052,16 +7069,27 @@ static bool reconcile_equal_uuid_bitmap_strategy(struct drbd_peer_device *peer_d
 		 * resync would pull a healthy UpToDate peer through Inconsistent
 		 * for nothing.
 		 */
-		we_hold = peer_device->comm_bm_set &&
+		self_holds = peer_device->comm_bm_set &&
 			(peer_device->comm_uuid_flags & UUID_FLAG_BITMAP_AUTHORITATIVE);
 		peer_holds = peer_device->dirty_bits &&
 			(peer_device->uuid_flags & UUID_FLAG_BITMAP_AUTHORITATIVE);
-		if (!we_hold && !peer_holds)
+		if (!self_holds && !peer_holds)
 			return false;
 
-		if (we_hold != peer_holds) {
-			enum drbd_disk_state holder = we_hold ? disk_state : peer_disk_state;
-			enum drbd_disk_state other = we_hold ? peer_disk_state : disk_state;
+		/*
+		 * A peer that announces DRBD_FF_RECONCILE_PRIMARY speaks
+		 * protocol 125 or later, so we do not need this primary rule
+		 * in the !by_provenance branch.
+		 */
+		if (primary_decides(peer_device, connecting, peer_role, disk_state,
+				    peer_disk_state, strategy)) {
+			*rule = RULE_RECONCILE_BITMAP;
+			return true;
+		}
+
+		if (self_holds != peer_holds) {
+			enum drbd_disk_state holder = self_holds ? disk_state : peer_disk_state;
+			enum drbd_disk_state other = self_holds ? peer_disk_state : disk_state;
 
 			if (holder != D_UP_TO_DATE || other < D_OUTDATED)
 				return false;
@@ -7108,12 +7136,12 @@ static bool reconcile_equal_uuid_bitmap_strategy(struct drbd_peer_device *peer_d
 		    (peer_device->uuid_flags & UUID_FLAG_PRIMARY_LOST_QUORUM))
 			return false;
 
-		we_hold = peer_device->comm_bm_set != 0;
+		self_holds = peer_device->comm_bm_set != 0;
 		peer_holds = peer_device->dirty_bits != 0;
 	}
 
 	*rule = RULE_RECONCILE_BITMAP;
-	if (we_hold != peer_holds) {
+	if (self_holds != peer_holds) {
 		/*
 		 * The primary neighbor overrides the holder only between two
 		 * UpToDate copies. From protocol 125 on, the non-holder may be
@@ -7126,7 +7154,7 @@ static bool reconcile_equal_uuid_bitmap_strategy(struct drbd_peer_device *peer_d
 
 		if (!both_up_to_date ||
 		    !primary_neighbor_decides(peer_device, connecting, strategy))
-			*strategy = we_hold ?
+			*strategy = self_holds ?
 				SYNC_SOURCE_USE_BITMAP : SYNC_TARGET_USE_BITMAP;
 	} else {
 		/*
@@ -7168,13 +7196,14 @@ static bool reconcile_equal_uuid_bitmap_strategy(struct drbd_peer_device *peer_d
 }
 
 static void maybe_reconcile_equal_uuid_bitmap(struct drbd_peer_device *peer_device,
+					      enum drbd_role peer_role,
 					      enum drbd_disk_state disk_state,
 					      enum drbd_disk_state peer_disk_state,
 					      enum sync_strategy *strategy,
 					      enum sync_rule *rule)
 {
-	if (!reconcile_equal_uuid_bitmap_strategy(peer_device, disk_state, peer_disk_state,
-						  strategy, rule))
+	if (!reconcile_equal_uuid_bitmap_strategy(peer_device, peer_role, disk_state,
+						  peer_disk_state, strategy, rule))
 		return;
 
 	/* Mark this as a reconciliation resync, like the connected dagtag reconcile
@@ -7192,6 +7221,7 @@ static void maybe_reconcile_equal_uuid_bitmap(struct drbd_peer_device *peer_devi
 }
 
 static void disk_states_to_strategy(struct drbd_peer_device *peer_device,
+				    enum drbd_role peer_role,
 				    enum drbd_disk_state peer_disk_state,
 				    enum sync_strategy *strategy, enum sync_rule *rule,
 				    int *peer_node_id)
@@ -7245,16 +7275,16 @@ static void disk_states_to_strategy(struct drbd_peer_device *peer_device,
 			  drbd_disk_str(disk_state), drbd_disk_str(peer_disk_state));
 	}
 
-	maybe_reconcile_equal_uuid_bitmap(peer_device, disk_state, peer_disk_state,
+	maybe_reconcile_equal_uuid_bitmap(peer_device, peer_role, disk_state, peer_disk_state,
 					  strategy, rule);
 }
 
 static enum sync_strategy drbd_attach_handshake(struct drbd_peer_device *peer_device,
+						  enum drbd_role peer_role,
 						  enum drbd_disk_state peer_disk_state)
 {
 	struct drbd_device *device = peer_device->device;
 	struct drbd_connection *connection = peer_device->connection;
-	enum drbd_role peer_role = connection->peer_role[NOW];
 	enum sync_strategy strategy;
 	enum sync_rule rule;
 	int peer_node_id, err;
@@ -7267,7 +7297,8 @@ static enum sync_strategy drbd_attach_handshake(struct drbd_peer_device *peer_de
 	if (!is_strategy_determined(strategy))
 		return strategy;
 
-	disk_states_to_strategy(peer_device, peer_disk_state, &strategy, &rule, &peer_node_id);
+	disk_states_to_strategy(peer_device, peer_role, peer_disk_state, &strategy, &rule,
+				&peer_node_id);
 
 	if (strategy == SPLIT_BRAIN_AUTO_RECOVER &&
 	    (!drbd_device_stable(device, NULL) ||
@@ -7441,7 +7472,8 @@ static enum sync_strategy drbd_sync_handshake(struct drbd_peer_device *peer_devi
 		}
 	}
 
-	disk_states_to_strategy(peer_device, peer_disk_state, &strategy, &rule, &peer_node_id);
+	disk_states_to_strategy(peer_device, peer_role, peer_disk_state, &strategy, &rule,
+				&peer_node_id);
 
 	if (strategy == SPLIT_BRAIN_AUTO_RECOVER && (!drbd_device_stable(device, NULL) || !(peer_device->uuid_flags & UUID_FLAG_STABLE))) {
 		drbd_warn(peer_device, "Ignore Split-Brain, for now, at least one side unstable\n");
@@ -7737,7 +7769,8 @@ static int receive_protocol(struct drbd_connection *connection, struct packet_in
 		 * change.
 		 */
 
-		peer_integrity_tfm = crypto_alloc_shash(integrity_alg, 0, 0);
+		peer_integrity_tfm = drbd_alloc_digest(connection, integrity_alg,
+						       "data-integrity-alg", true);
 		if (IS_ERR(peer_integrity_tfm)) {
 			peer_integrity_tfm = NULL;
 			drbd_err(connection, "peer data-integrity-alg %s not supported\n",
@@ -7807,15 +7840,15 @@ disconnect:
  * return: NULL (alg name was "")
  *         ERR_PTR(error) if something goes wrong
  *         or the crypto hash ptr, if it worked out ok. */
-static struct crypto_shash *drbd_crypto_alloc_digest_safe(const struct drbd_device *device,
-		const char *alg, const char *name)
+static struct crypto_shash *drbd_crypto_alloc_digest_safe(struct drbd_connection *connection,
+		const struct drbd_device *device, const char *alg, const char *name)
 {
 	struct crypto_shash *tfm;
 
 	if (!alg[0])
 		return NULL;
 
-	tfm = crypto_alloc_shash(alg, 0, 0);
+	tfm = drbd_alloc_digest(connection, alg, name, true);
 	if (IS_ERR(tfm)) {
 		drbd_err(device, "Can not allocate \"%s\" as %s (reason: %ld)\n",
 			alg, name, PTR_ERR(tfm));
@@ -7912,7 +7945,7 @@ static int receive_SyncParam(struct drbd_connection *connection, struct packet_i
 				drbd_warn(device, "Different verify-alg settings. me=\"%s\" peer=\"%s\", online verify will be refused\n",
 				    old_net_conf->verify_alg, p->verify_alg);
 			} else {
-				verify_tfm = drbd_crypto_alloc_digest_safe(device,
+				verify_tfm = drbd_crypto_alloc_digest_safe(connection, device,
 						p->verify_alg, "verify-alg");
 				if (IS_ERR(verify_tfm)) {
 					verify_tfm = NULL;
@@ -7927,7 +7960,7 @@ static int receive_SyncParam(struct drbd_connection *connection, struct packet_i
 				    old_net_conf->csums_alg, p->csums_alg);
 				goto disconnect;
 			}
-			csums_tfm = drbd_crypto_alloc_digest_safe(device,
+			csums_tfm = drbd_crypto_alloc_digest_safe(connection, device,
 					p->csums_alg, "csums-alg");
 			if (IS_ERR(csums_tfm)) {
 				csums_tfm = NULL;
@@ -8492,10 +8525,11 @@ static int drbd_resync(struct drbd_peer_device *peer_device,
 	announced_pdsk = test_bit(PEER_UPGRADE_PREDICTED, peer_device->flags) ?
 		D_OUTDATED : peer_disk_state;
 	if (reason == DISKLESS_PRIMARY)
-		disk_states_to_strategy(peer_device, peer_disk_state, &strategy,
+		disk_states_to_strategy(peer_device, peer_role, peer_disk_state, &strategy,
 					&rule, &peer_node_id);
 	else
-		maybe_reconcile_equal_uuid_bitmap(peer_device, peer_device->comm_state.disk,
+		maybe_reconcile_equal_uuid_bitmap(peer_device, peer_role,
+						  peer_device->comm_state.disk,
 						  announced_pdsk, &strategy, &rule);
 
 	new_repl_state = strategy_to_repl_state(peer_device, peer_role, strategy);
@@ -8538,7 +8572,13 @@ static int drbd_resync(struct drbd_peer_device *peer_device,
 		return 0;
 	}
 
+	if (new_repl_state == L_WF_BITMAP_T)
+		set_bit(WF_BITMAP_T_WATCHED, peer_device->flags);
 	rv = change_repl_state(peer_device, new_repl_state, CS_VERBOSE, tag);
+	if (rv == SS_SUCCESS && new_repl_state == L_WF_BITMAP_T && rule == RULE_RECONCILE_BITMAP)
+		set_bit(RECONCILE_UNSTABLE_TARGET, peer_device->flags);
+	if (rv < SS_SUCCESS)
+		clear_bit(WF_BITMAP_T_WATCHED, peer_device->flags);
 	if ((rv == SS_NOTHING_TO_DO || rv == SS_RESYNC_RUNNING) &&
 	    (new_repl_state == L_WF_BITMAP_S || new_repl_state == L_WF_BITMAP_T)) {
 		/* Those events might happen very quickly. In case we are still processing
@@ -8548,6 +8588,46 @@ static int drbd_resync(struct drbd_peer_device *peer_device,
 		drbd_info(peer_device, "...postponing this until current resync finished\n");
 	}
 	return 0;
+}
+
+/*
+ * Two nodes that become stable at about the same time send each other
+ * UUID_FLAG_GOT_STABLE, and each answers the other's with UUID_FLAG_RESYNC and
+ * an after-unstable handshake. The GOT_STABLE a node answers may carry bits its
+ * sender has forgotten since, so both can decide to reconcile as the target of
+ * the other and wait in L_WF_BITMAP_T for a bitmap neither sends.
+ *
+ * The RESYNC that follows is the peer's own answer, and with RECONCILIATION_RESYNC
+ * set no handshake runs on it. If it shows that the peer holds no authoritative
+ * bits for us, it did not decide to be our source, and the reconcile is void.
+ *
+ * Leaving L_WF_BITMAP_T ends the reconcile hold, so the handshake that was
+ * skipped can run now. Without a resync it lifts the Outdated the reconcile
+ * set, while the peer is still known by the disk state it decided with.
+ */
+static void drop_stale_reconcile_target(struct drbd_peer_device *peer_device)
+{
+	struct drbd_device *device = peer_device->device;
+	bool peer_holds = peer_device->dirty_bits &&
+		(peer_device->uuid_flags & UUID_FLAG_BITMAP_AUTHORITATIVE);
+	enum drbd_state_rv rv;
+
+	if (!test_bit(RECONCILE_UNSTABLE_TARGET, peer_device->flags) ||
+	    peer_device->repl_state[NOW] != L_WF_BITMAP_T || peer_holds)
+		return;
+
+	if (!get_ldev(device))
+		return;
+	if ((peer_device->current_uuid & ~UUID_PRIMARY) !=
+	    (drbd_current_uuid(device) & ~UUID_PRIMARY))
+		goto out;
+
+	drbd_info(peer_device, "Peer holds no out-of-sync bits for us, dropping the reconcile\n");
+	rv = change_repl_state(peer_device, L_ESTABLISHED, CS_VERBOSE, "reconcile-dropped");
+	if (rv >= SS_SUCCESS)
+		drbd_resync(peer_device, AFTER_UNSTABLE);
+out:
+	put_ldev(device);
 }
 
 /* An Outdated peer upgrades itself when we trigger it (sanitize_state()); record
@@ -8567,8 +8647,8 @@ void drbd_predict_peer_upgrade(struct drbd_peer_device *peer_device)
 	    disk_state < D_CONSISTENT || !get_ldev(device))
 		return;
 	strategy = drbd_handshake(peer_device, &rule, &peer_node_id, false);
-	reconcile_equal_uuid_bitmap_strategy(peer_device, disk_state, D_OUTDATED,
-					     &strategy, &rule);
+	reconcile_equal_uuid_bitmap_strategy(peer_device, peer_device->connection->peer_role[NOW],
+					     disk_state, D_OUTDATED, &strategy, &rule);
 	put_ldev(device);
 	if (strategy != NO_SYNC)
 		return;
@@ -8620,7 +8700,7 @@ static void propagate_skip_initial_to_diskless(struct drbd_device *device)
 	}
 }
 
-static int __receive_uuids(struct drbd_peer_device *peer_device, u64 node_mask)
+static int __receive_uuids(struct drbd_peer_device *peer_device, u64 previous_uuid, u64 node_mask)
 {
 	enum drbd_repl_state repl_state = peer_device->repl_state[NOW];
 	struct drbd_device *device = peer_device->device;
@@ -8677,7 +8757,8 @@ static int __receive_uuids(struct drbd_peer_device *peer_device, u64 node_mask)
 		}
 
 		if (peer_device->uuid_flags & UUID_FLAG_NEW_DATAGEN)
-			drbd_uuid_received_new_current(peer_device, peer_device->current_uuid, node_mask);
+			drbd_uuid_received_new_current(peer_device, peer_device->current_uuid,
+						       previous_uuid, node_mask);
 
 		err = drbd_uuid_detect_finished_resyncs(peer_device);
 
@@ -8730,6 +8811,7 @@ static int receive_uuids(struct drbd_connection *connection, struct packet_info 
 	struct drbd_peer_device *peer_device;
 	struct p_uuids *p = pi->data;
 	int history_uuids, i;
+	u64 previous_uuid;
 
 	peer_device = conn_peer_device(connection, pi->vnr);
 	if (!peer_device)
@@ -8738,6 +8820,7 @@ static int receive_uuids(struct drbd_connection *connection, struct packet_info 
 	history_uuids = min_t(int, HISTORY_UUIDS_V08,
 			      ARRAY_SIZE(peer_device->history_uuids));
 
+	previous_uuid = peer_device->current_uuid;
 	peer_device->current_uuid = be64_to_cpu(p->current_uuid);
 	peer_device->bitmap_uuids[node_id] = be64_to_cpu(p->bitmap_uuid);
 	for (i = 0; i < history_uuids; i++)
@@ -8748,7 +8831,7 @@ static int receive_uuids(struct drbd_connection *connection, struct packet_info 
 	peer_device->uuid_flags = be64_to_cpu(p->uuid_flags) | UUID_FLAG_STABLE;
 	set_bit(UUIDS_RECEIVED, peer_device->flags);
 
-	return __receive_uuids(peer_device, 0);
+	return __receive_uuids(peer_device, previous_uuid, 0);
 }
 
 static int receive_uuids110(struct drbd_connection *connection, struct packet_info *pi)
@@ -8756,7 +8839,7 @@ static int receive_uuids110(struct drbd_connection *connection, struct packet_in
 	struct drbd_peer_device *peer_device;
 	struct p_uuids110 *p = pi->data;
 	int bitmap_uuids, history_uuids, rest, i, pos, err;
-	u64 bitmap_uuids_mask, node_mask;
+	u64 bitmap_uuids_mask, node_mask, previous_uuid;
 	struct drbd_peer_md *peer_md = NULL;
 	struct drbd_device *device;
 	int not_allocated = -1;
@@ -8805,6 +8888,7 @@ static int receive_uuids110(struct drbd_connection *connection, struct packet_in
 	 * it, the peer's handshake report is the truth -- take it, so we do not
 	 * treat the peer as UpToDate at a generation it never persisted.
 	 */
+	previous_uuid = peer_device->current_uuid;
 	if (test_bit(CURRENT_UUID_UNCONFIRMED, peer_device->flags) ||
 	    device->resource->role[NOW] != R_PRIMARY ||
 	    device->disk_state[NOW] != D_DISKLESS ||
@@ -8854,7 +8938,7 @@ static int receive_uuids110(struct drbd_connection *connection, struct packet_in
 	    peer_device->uuid_flags & UUID_FLAG_STABLE)
 		check_resync_source(peer_device, node_mask);
 
-	err = __receive_uuids(peer_device, node_mask);
+	err = __receive_uuids(peer_device, previous_uuid, node_mask);
 	if (err)
 		return err;
 
@@ -8881,6 +8965,8 @@ static int receive_uuids110(struct drbd_connection *connection, struct packet_in
 				put_ldev(device);
 			}
 		}
+	} else if (peer_device->uuid_flags & UUID_FLAG_RESYNC) {
+		drop_stale_reconcile_target(peer_device);
 	}
 
 	return err;
@@ -9537,6 +9623,7 @@ static void peer_device_init_connect_state(struct drbd_peer_device *peer_device)
 {
 	clear_bit(INITIAL_STATE_SENT, peer_device->flags);
 	clear_bit(INITIAL_STATE_RECEIVED, peer_device->flags);
+	peer_device->last_repl_state = L_OFF;
 	clear_bit(HAVE_SIZES, peer_device->flags);
 	clear_bit(UUIDS_RECEIVED, peer_device->flags);
 	clear_bit(CURRENT_UUID_RECEIVED, peer_device->flags);
@@ -10267,7 +10354,8 @@ static void drbd_try_to_get_resynced(struct drbd_device *device)
 		spin_lock_irq(&device->ldev->md.uuid_lock);
 		strategy = drbd_uuid_compare(peer_device, &rule, &peer_node_id);
 		spin_unlock_irq(&device->ldev->md.uuid_lock);
-		disk_states_to_strategy(peer_device, peer_device->disk_state[NOW], &strategy, &rule,
+		disk_states_to_strategy(peer_device, peer_device->connection->peer_role[NOW],
+					peer_device->disk_state[NOW], &strategy, &rule,
 					&peer_node_id);
 		drbd_info(peer_device, "strategy = %s\n", strategy_descriptor(strategy).name);
 		if (strategy_descriptor(strategy).resync_peer_preference > best_preference) {
@@ -10564,6 +10652,7 @@ static int receive_state(struct drbd_connection *connection, struct packet_info 
 	union drbd_state old_peer_state, peer_state;
 	enum drbd_disk_state peer_disk_state;
 	enum drbd_repl_state new_repl_state;
+	enum drbd_repl_state prev_peer_repl_state;
 	bool peer_was_resync_target, do_handshake = false;
 	bool consumed_resync;
 	enum chg_state_flags begin_state_chg_flags = CS_VERBOSE | CS_WAIT_COMPLETE;
@@ -10610,6 +10699,12 @@ static int receive_state(struct drbd_connection *connection, struct packet_info 
 		drbd_info(peer_device, "real peer disk state = %s\n", drbd_disk_str(peer_disk_state));
 	}
 
+	/* Record it before acting on it: a state change below can make us
+	 * announce our own state, and drbd_send_state() checks it against this.
+	 */
+	prev_peer_repl_state = peer_device->last_repl_state;
+	WRITE_ONCE(peer_device->last_repl_state, peer_state.conn);
+
 	read_lock_irq(&resource->state_rwlock);
 	old_peer_state = drbd_get_peer_device_state(peer_device, NOW);
 	read_unlock_irq(&resource->state_rwlock);
@@ -10623,14 +10718,22 @@ static int receive_state(struct drbd_connection *connection, struct packet_info 
 	if (old_peer_state.conn <= C_TEAR_DOWN)
 		return -ECONNRESET;
 
+	if (connection->agreed_pro_version >= 110 &&
+	    repl_states_conflict(old_peer_state.conn, peer_state.conn)) {
+		drbd_err(peer_device, "Peer is %s as well; reconnecting\n",
+			 drbd_repl_str(peer_state.conn));
+		drbd_abandon_wf_bitmap_t(connection);
+		return -EPROTO;
+	}
+
 	if (!test_bit(INITIAL_STATE_RECEIVED, peer_device->flags) &&
 	    peer_state.role == R_PRIMARY && peer_device->uuid_flags & UUID_FLAG_STABLE)
 		check_resync_source(peer_device, peer_device->uuid_node_mask);
 
 	peer_was_resync_target =
 		connection->agreed_pro_version >= 110 ?
-		peer_device->last_repl_state == L_SYNC_TARGET ||
-		peer_device->last_repl_state == L_PAUSED_SYNC_T
+		prev_peer_repl_state == L_SYNC_TARGET ||
+		prev_peer_repl_state == L_PAUSED_SYNC_T
 		:
 		true;
 	/* If this is the "end of sync" confirmation, usually the peer disk
@@ -10666,10 +10769,8 @@ static int receive_state(struct drbd_connection *connection, struct packet_info 
 			}
 
 			if (finish_now || old_peer_state.conn == L_SYNC_SOURCE ||
-			    old_peer_state.conn == L_PAUSED_SYNC_S) {
+			    old_peer_state.conn == L_PAUSED_SYNC_S)
 				drbd_resync_finished(peer_device, peer_state.disk);
-				peer_device->last_repl_state = peer_state.conn;
-			}
 			return 0;
 		}
 	}
@@ -10679,7 +10780,6 @@ static int receive_state(struct drbd_connection *connection, struct packet_info 
 	    peer_state.conn == L_ESTABLISHED && peer_disk_state == D_UP_TO_DATE) {
 		ov_out_of_sync_print(peer_device);
 		drbd_resync_finished(peer_device, D_MASK);
-		peer_device->last_repl_state = peer_state.conn;
 		return 0;
 	}
 
@@ -10792,7 +10892,8 @@ static int receive_state(struct drbd_connection *connection, struct packet_info 
 		} else if (old_peer_state.conn == L_ESTABLISHED &&
 			   (peer_state.disk == D_NEGOTIATING ||
 			    old_peer_state.disk == D_NEGOTIATING)) {
-			strategy = drbd_attach_handshake(peer_device, peer_disk_state);
+			strategy = drbd_attach_handshake(peer_device, peer_state.role,
+							  peer_disk_state);
 			new_repl_state = strategy_to_repl_state(peer_device, peer_state.role, strategy);
 			if (new_repl_state == L_ESTABLISHED && device->disk_state[NOW] == D_UP_TO_DATE)
 				peer_disk_state = D_UP_TO_DATE;
@@ -11010,7 +11111,6 @@ static int receive_state(struct drbd_connection *connection, struct packet_info 
 
 	drbd_md_sync(device); /* update connected indicator, effective_size, ... */
 
-	peer_device->last_repl_state = peer_state.conn;
 	return 0;
 fail:
 	change_cstate(connection, C_DISCONNECTING, CS_HARD);
@@ -11593,6 +11693,13 @@ static int receive_peer_dagtag(struct drbd_connection *connection, struct packet
 	wait_event(resource->state_wait,
 		   !test_bit(NOTIFY_PEERS_LOST_PRIMARY, &lost_peer->flags));
 
+	/* The peer's answer to our answer repeats the position we decided on */
+	if (connection->reconcile_decided.lost_node_id == be32_to_cpu(p->node_id) &&
+	    connection->reconcile_decided.dagtag_sector == be64_to_cpu(p->dagtag))
+		goto out;
+	connection->reconcile_decided.lost_node_id = be32_to_cpu(p->node_id);
+	connection->reconcile_decided.dagtag_sector = be64_to_cpu(p->dagtag);
+
 	dagtag_offset = atomic64_read(&lost_peer->last_dagtag_sector) - (s64)be64_to_cpu(p->dagtag);
 	if (strategy == SYNC_SOURCE_USE_BITMAP)  {
 		new_repl_state = L_WF_BITMAP_S;
@@ -11643,6 +11750,9 @@ static int receive_peer_dagtag(struct drbd_connection *connection, struct packet
 	} else {
 		drbd_info(connection, "No reconciliation resync even though \'%s\' disappeared. (o=%d)\n",
 			  lost_peer->transport.net_conf->name, (int)dagtag_offset);
+
+		/* As with L_WF_BITMAP_S: the peer may have dropped ours, so it decides too */
+		drbd_send_peer_dagtag(connection, lost_peer);
 
 		/* Only bits this loss set are covered by the equal dagtags.
 		 * Do not consume the flag: a second primary lost at the same
@@ -11735,7 +11845,7 @@ static int receive_current_uuid(struct drbd_connection *connection, struct packe
 	struct drbd_peer_device *peer_device;
 	struct drbd_device *device;
 	struct p_current_uuid *p = pi->data;
-	u64 current_uuid, weak_nodes;
+	u64 current_uuid, previous_uuid, weak_nodes;
 	bool moved_on;
 
 	peer_device = conn_peer_device(connection, pi->vnr);
@@ -11748,6 +11858,7 @@ static int receive_current_uuid(struct drbd_connection *connection, struct packe
 	weak_nodes |= NODE_MASK(peer_device->node_id);
 	moved_on = drbd_diskless_moved_on(peer_device, current_uuid);
 
+	previous_uuid = peer_device->current_uuid;
 	peer_device->current_uuid = current_uuid;
 
 	if (get_ldev(device)) {
@@ -11782,7 +11893,8 @@ static int receive_current_uuid(struct drbd_connection *connection, struct packe
 		 * resync target (so resync-end adoption brings us to the
 		 * primary's generation), drop otherwise.
 		 */
-		drbd_uuid_received_new_current(peer_device, current_uuid, weak_nodes);
+		drbd_uuid_received_new_current(peer_device, current_uuid, previous_uuid,
+					       weak_nodes);
 		drbd_md_sync_if_dirty(device);
 		put_ldev(device);
 	} else if (peer_device->repl_state[NOW] >= L_ESTABLISHED &&
@@ -12234,52 +12346,86 @@ static void drbd_cancel_conflicting_resync_requests(struct drbd_peer_device *pee
 		queue_work(submit_conflict->wq, &submit_conflict->worker);
 }
 
-/* Peer writes that are held waiting for a conflicting interval to resolve keep
- * active_ee_cnt above zero. If the conflict cannot resolve, conn_disconnect()
- * would wait for active_ee_cnt forever. Cancelling such writes is okay, since
- * they could have been lost in flight as well.
+/* Peers with a resync request that a peer write of this peer device waits for,
+ * where the request waits for the peer: for its reply, or for its ack.
  */
-static void cancel_conflicting_peer_writes(struct drbd_peer_device *peer_device)
+static u64 resync_peers_blocking_peer_writes(struct drbd_peer_device *peer_device)
 {
 	struct drbd_device *device = peer_device->device;
-	struct conflict_worker *submit_conflict = &device->submit_conflict;
 	struct rb_node *node;
-	bool any_queued = false;
+	u64 node_mask = 0;
 
 	spin_lock_irq(&device->interval_lock);
 	for (node = rb_first(&device->requests); node; node = rb_next(node)) {
 		struct drbd_interval *i = rb_entry(node, struct drbd_interval, rb);
-		struct drbd_peer_request *peer_req;
+		struct drbd_interval *j;
 
-		if (i->type != INTERVAL_PEER_WRITE)
+		if (i->type != INTERVAL_PEER_WRITE || test_bit(INTERVAL_SUBMITTED, &i->flags) ||
+		    container_of(i, struct drbd_peer_request, i)->peer_device != peer_device)
 			continue;
 
-		peer_req = container_of(i, struct drbd_peer_request, i);
+		drbd_for_each_overlap(j, &device->requests, i->sector, i->size) {
+			struct drbd_peer_request *resync_req;
 
-		if (peer_req->peer_device != peer_device)
-			continue;
+			if (!drbd_interval_is_resync(j) ||
+			    !test_bit(INTERVAL_READY_TO_SEND, &j->flags) ||
+			    test_bit(INTERVAL_RECEIVED, &j->flags))
+				continue;
 
-		if (test_bit(INTERVAL_SUBMITTED, &i->flags) ||
-				test_bit(INTERVAL_CANCELED, &i->flags))
-			continue;
-
-		set_bit(INTERVAL_CANCELED, &i->flags);
-
-		if (test_bit(INTERVAL_SUBMIT_CONFLICT_QUEUED, &i->flags))
-			continue;
-
-		set_bit(INTERVAL_SUBMIT_CONFLICT_QUEUED, &i->flags);
-
-		spin_lock(&submit_conflict->lock);
-		list_add_tail(&peer_req->w.list, &submit_conflict->peer_writes);
-		spin_unlock(&submit_conflict->lock);
-
-		any_queued = true;
+			resync_req = container_of(j, struct drbd_peer_request, i);
+			if (resync_req->peer_device != peer_device)
+				node_mask |= NODE_MASK(resync_req->peer_device->node_id);
+		}
 	}
 	spin_unlock_irq(&device->interval_lock);
 
-	if (any_queued)
-		queue_work(submit_conflict->wq, &submit_conflict->worker);
+	return node_mask;
+}
+
+/* A peer write of a lost connection can wait for a resync request with another
+ * peer, and nothing else bounds that request: give the peer ko-count * timeout.
+ */
+static void disconnect_peers_blocking_peer_writes(struct drbd_connection *lost_connection,
+						  unsigned long start_jif)
+{
+	struct drbd_resource *resource = lost_connection->resource;
+	struct drbd_peer_device *peer_device;
+	struct drbd_connection *connection;
+	u64 node_mask = 0;
+	u64 im;
+	int vnr;
+
+	rcu_read_lock();
+	idr_for_each_entry(&lost_connection->peer_devices, peer_device, vnr)
+		node_mask |= resync_peers_blocking_peer_writes(peer_device);
+	rcu_read_unlock();
+
+	if (!node_mask)
+		return;
+
+	for_each_connection_ref(connection, im, resource) {
+		unsigned long limit;
+		struct drbd_net_conf *nc;
+
+		if (!(node_mask & NODE_MASK(connection->peer_node_id)) ||
+		    connection->cstate[NOW] != C_CONNECTED)
+			continue;
+
+		rcu_read_lock();
+		nc = rcu_dereference(connection->transport.net_conf);
+		limit = nc->timeout * HZ / 10 * (nc->ko_count ?: 1);
+		rcu_read_unlock();
+
+		if (time_before(jiffies, start_jif + limit))
+			continue;
+
+		rcu_read_lock();
+		drbd_warn(connection, "A resync request keeps a write of %s waiting for %ums; disconnecting\n",
+			  rcu_dereference(lost_connection->transport.net_conf)->name,
+			  jiffies_to_msecs(jiffies - start_jif));
+		rcu_read_unlock();
+		change_cstate(connection, C_TIMEOUT, CS_HARD);
+	}
 }
 
 static void cancel_dagtag_dependent_requests(struct drbd_resource *resource, unsigned int node_id)
@@ -12333,6 +12479,7 @@ static void cleanup_resync_leftovers(struct drbd_peer_device *peer_device)
 	timer_delete_sync(&peer_device->resync_timer);
 	resync_timer_fn(&peer_device->resync_timer);
 	timer_delete_sync(&peer_device->start_resync_timer);
+	timer_delete_sync(&peer_device->wf_bitmap_t_timer);
 }
 
 static void free_waiting_resync_requests(struct drbd_connection *connection)
@@ -12595,10 +12742,12 @@ static void peer_device_disconnected(struct drbd_peer_device *peer_device)
 	 */
 	clear_bit(RECONCILE_INJECT_CUR_UUID, peer_device->flags);
 	clear_bit(SEND_RECONCILE_UUID, peer_device->flags);
+	clear_bit(REPL_STATE_CONFLICT, peer_device->flags);
 	/* If a handshake reconcile armed RECONCILIATION_RESYNC but no resync
 	 * followed, drop it so it cannot mislabel a later resync.
 	 */
 	clear_bit(RECONCILIATION_RESYNC, peer_device->flags);
+	clear_bit(RECONCILE_UNSTABLE_TARGET, peer_device->flags);
 
 	peer_device_init_connect_state(peer_device);
 
@@ -12756,6 +12905,8 @@ static void drbd_notify_peers_lost_primary(struct drbd_connection *lost_peer)
 
 		if (connection == lost_peer)
 			continue;
+		/* A new loss: the peer's next position is decided anew */
+		connection->reconcile_decided.lost_node_id = -1;
 		if (connection->cstate[NOW] != C_CONNECTED)
 			continue;
 
@@ -12893,6 +13044,7 @@ static void conn_disconnect(struct drbd_connection *connection)
 	struct drbd_peer_device *peer_device;
 	enum drbd_conn_state oc;
 	unsigned long irq_flags;
+	unsigned long drain_start_jif;
 	bool reconsider = false;
 	bool kept_for_resend;
 	bool dry_run;
@@ -12942,16 +13094,27 @@ static void conn_disconnect(struct drbd_connection *connection)
 	connection->after_reconciliation.lost_node_id = -1;
 	connection->reconcile_handshake.lost_node_id = -1;
 	connection->reconcile_handshake.sent_lost_node = false;
+	connection->reconcile_decided.lost_node_id = -1;
 
-	rcu_read_lock();
-	idr_for_each_entry(&connection->peer_devices, peer_device, vnr)
-		cancel_conflicting_peer_writes(peer_device);
-	rcu_read_unlock();
+	if (test_bit(NOTIFY_PEERS_LOST_PRIMARY, &connection->flags))
+		note_bitmaps_held_at_primary_loss(connection);
 
 	/* Wait for current activity to cease.  This includes waiting for
-	 * peer_request queued to the submitter workqueue. */
-	wait_event(connection->ee_wait,
-		atomic_read(&connection->active_ee_cnt) == 0);
+	 * peer_request queued to the submitter workqueue. Those may wait for
+	 * an activity log extent that a completed write of this connection
+	 * holds until its peer ack, so release these extents meanwhile.
+	 */
+	drain_start_jif = jiffies;
+	for (;;) {
+		drbd_finish_peer_reqs(connection);
+		cleanup_unacked_peer_requests(connection, true);
+		if (atomic_read(&connection->active_ee_cnt) == 0)
+			break;
+		if (!wait_event_timeout(connection->ee_wait,
+				atomic_read(&connection->active_ee_cnt) == 0 ||
+				atomic_read(&connection->done_ee_cnt), HZ))
+			disconnect_peers_blocking_peer_writes(connection, drain_start_jif);
+	}
 
 	/* wait for all w_e_end_data_req, w_e_end_rsdata_req, w_send_barrier,
 	 * etc. which may still be on the worker queue to be "canceled" */
@@ -13013,9 +13176,7 @@ static void conn_disconnect(struct drbd_connection *connection)
 	if (i)
 		drbd_info(connection, "dagtag_wait_ee not empty, killed %u entries\n", i);
 
-	if (test_bit(NOTIFY_PEERS_LOST_PRIMARY, &connection->flags))
-		note_bitmaps_held_at_primary_loss(connection);
-	cleanup_unacked_peer_requests(connection);
+	cleanup_unacked_peer_requests(connection, false);
 	cleanup_peer_ack_list(connection);
 
 	i = atomic_read(&connection->pp_in_use);
@@ -13086,6 +13247,8 @@ static void conn_disconnect(struct drbd_connection *connection)
 	if (test_bit(NOTIFY_PEERS_LOST_PRIMARY, &connection->flags)) {
 		drbd_notify_peers_lost_primary(connection);
 		clear_bit(NOTIFY_PEERS_LOST_PRIMARY, &connection->flags);
+		/* receive_peer_dagtag() and conn_connect() wait for this */
+		wake_up_all(&resource->state_wait);
 		reconsider = true;
 	}
 
@@ -14649,14 +14812,20 @@ void apply_unacked_peer_requests(struct drbd_connection *connection)
 	spin_unlock_irqrestore(&connection->peer_reqs_lock, flags);
 }
 
-static void cleanup_unacked_peer_requests(struct drbd_connection *connection)
+/* The peer ack for these writes will not come: mark them out of sync toward
+ * the other peers and release their activity log extents.
+ */
+static void cleanup_unacked_peer_requests(struct drbd_connection *connection, bool completed_only)
 {
 	struct drbd_peer_request *peer_req, *tmp;
 	LIST_HEAD(work_list);
 	u64 any_send_oos_pending = 0;
 
 	spin_lock_irq(&connection->peer_reqs_lock);
-	list_splice_init(&connection->peer_requests, &work_list);
+	list_for_each_entry_safe(peer_req, tmp, &connection->peer_requests, recv_order) {
+		if (!completed_only || test_bit(INTERVAL_COMPLETED, &peer_req->i.flags))
+			list_move_tail(&peer_req->recv_order, &work_list);
+	}
 	spin_unlock_irq(&connection->peer_reqs_lock);
 
 	list_for_each_entry_safe(peer_req, tmp, &work_list, recv_order) {
@@ -14689,9 +14858,7 @@ static void cleanup_peer_ack_list(struct drbd_connection *connection)
 {
 	struct drbd_resource *resource = connection->resource;
 	struct drbd_peer_ack *peer_ack, *tmp;
-	struct drbd_request *req;
-	int idx = connection->peer_node_id;
-	u64 node_id_mask = NODE_MASK(idx);
+	u64 node_id_mask = NODE_MASK(connection->peer_node_id);
 
 	spin_lock_irq(&resource->peer_ack_lock);
 	list_for_each_entry_safe(peer_ack, tmp, &resource->peer_ack_list, list) {
@@ -14700,9 +14867,6 @@ static void cleanup_peer_ack_list(struct drbd_connection *connection)
 		peer_ack->queued_mask &= ~node_id_mask;
 		drbd_destroy_peer_ack_if_done(peer_ack);
 	}
-	req = resource->peer_ack_req;
-	if (req)
-		req->net_rq_state[idx] &= ~RQ_NET_SENT;
 	spin_unlock_irq(&resource->peer_ack_lock);
 }
 
