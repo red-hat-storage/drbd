@@ -485,6 +485,7 @@ struct drbd_peer_request {
 		};
 		struct { /* resync target requests */
 			unsigned int requested_size;
+			unsigned int flush_seq; /* bdev_flush_submitted at write completion */
 		};
 		struct { /* peer writes withheld from acknowledgment */
 			unsigned int wait_source_node_id;
@@ -605,6 +606,11 @@ enum {
 	 * reply is sent, counted in rs_read_sect_held.
 	 */
 	__EE_RS_READ_HELD,
+
+	/* SyncTarget: resync write succeeded; it keeps its ldev reference until
+	 * a flush submitted after its completion is done and its ack is released.
+	 */
+	__EE_RS_WAIT_FLUSH,
 };
 #define EE_MAY_SET_IN_SYNC     (1<<__EE_MAY_SET_IN_SYNC)
 #define EE_SET_OUT_OF_SYNC     (1<<__EE_SET_OUT_OF_SYNC)
@@ -629,6 +635,7 @@ enum {
 #define EE_SOURCE_UNREACHABLE	(1<<__EE_SOURCE_UNREACHABLE)
 #define EE_POSTPONE		(1<<__EE_POSTPONE)
 #define EE_ACK_DECIDED		(1<<__EE_ACK_DECIDED)
+#define EE_RS_WAIT_FLUSH	(1<<__EE_RS_WAIT_FLUSH)
 
 #define REQ_NO_BIO (REQ_OP_DRV_OUT) /* exception for drbd_alloc_peer_request(), DRBD private */
 
@@ -644,6 +651,7 @@ enum device_flag {
 	ABORT_MDIO,		/* Interrupt ongoing meta-data I/O */
 	AL_SUSPENDED,		/* Activity logging is currently suspended. */
 	AL_ENABLE_PENDING,	/* AL updates on, the in-core AL not yet on disk */
+	PROMOTING,		/* drbd_set_role() promotes: keep AL updates on */
 	UNREGISTERED,
 	FLUSH_PENDING,		/* if set, device->flush_jif is when we submitted that flush
 				 * from drbd_flush_after_epoch() */
@@ -672,6 +680,8 @@ enum device_flag {
 	CBT_BITMAPS_FLUSHED,	/* cbt-flush wrote the bitmap during this suspend-io */
 	RS_DEPTH_WAITERS,	/* a peer device has RS_DEPTH_DEFERRED set */
 	TWOPC_IO_SUSPENDED,	/* application I/O suspended until the running 2PC ends */
+	RS_FLUSH_SUBMITTED,	/* a flush for waiting resync writes is in flight */
+	RS_FLUSH_FAILED,	/* that flush failed; lower write_ordering from ack_sender */
 };
 
 /* The data-generation obligation of one volume.  A divergence-start event
@@ -1326,7 +1336,7 @@ struct drbd_resource {
 	struct timer_list twopc_timer;
 	struct work_struct twopc_work;
 	wait_queue_head_t twopc_wait;
-	struct {
+	struct twopc_state {
 		enum twopc_type type;
 		union {
 			struct twopc_resize {
@@ -1749,6 +1759,9 @@ struct drbd_peer_device {
 
 	/* Protected by connection->peer_reqs_lock */
 	struct list_head resync_requests; /* Resync requests in the order we sent them */
+	/* Written resync requests waiting for a backing device flush, via w.list */
+	struct list_head rs_wait_flush;
+	atomic_t rs_wait_flush_sect;
 	/*
 	 * If not NULL, all requests in resync_requests until this one have
 	 * been received. Discards are only counted as "received" once merging
@@ -1928,6 +1941,8 @@ struct drbd_device {
 	struct list_head pending_bitmap_io;
 
 	unsigned long flush_jif;
+	atomic_t bdev_flush_submitted; /* sequence number of the last submitted flush */
+	atomic_t bdev_flush_completed; /* highest sequence number of a successful flush */
 #ifdef CONFIG_DEBUG_FS
 	struct dentry *debugfs_minor;
 	struct dentry *debugfs_vol;
@@ -2674,6 +2689,23 @@ void drbd_bm_copy_slot(struct drbd_device *device, unsigned int from_index,
 		       unsigned int to_index);
 void drbd_bm_or_slot(struct drbd_device *device, unsigned int from_index,
 		     unsigned int to_index);
+/* Flush sequence numbers wrap; compare them by their difference. */
+static inline bool flush_seq_before(unsigned int a, unsigned int b)
+{
+	return (int)(a - b) < 0;
+}
+
+struct al_extent {
+	struct lc_element lce;
+	/* bdev_flush_submitted when a write to the extent last completed */
+	unsigned int flush_seq;
+};
+
+static inline struct al_extent *to_al_extent(struct lc_element *e)
+{
+	return container_of(e, struct al_extent, lce);
+}
+
 /* drbd_main.c */
 
 extern struct workqueue_struct *ping_ack_sender;
@@ -3058,6 +3090,7 @@ static inline void drbd_submit_bio_noacct(struct drbd_device *device,
 
 void drbd_bump_write_ordering(struct drbd_resource *resource, struct drbd_backing_dev *bdev,
 			      enum write_ordering_e wo);
+void drbd_bdev_flush_done(struct drbd_device *device, unsigned int seq);
 
 void twopc_timer_fn(struct timer_list *t);
 void connect_timer_fn(struct timer_list *t);
@@ -3072,6 +3105,7 @@ bool drbd_al_try_lock_for_transaction(struct drbd_device *device);
 int drbd_al_begin_io_nonblock(struct drbd_device *device,
 			      struct drbd_interval *i);
 void drbd_al_begin_io_commit(struct drbd_device *device);
+void drbd_al_enable_now(struct drbd_device *device);
 bool drbd_al_begin_io_fastpath(struct drbd_device *device,
 			       struct drbd_interval *i);
 bool drbd_al_complete_io(struct drbd_device *device, struct drbd_interval *i);
@@ -3109,6 +3143,7 @@ int __drbd_change_sync(struct drbd_peer_device *peer_device, sector_t sector,
 #define drbd_rs_failed_io(peer_device, sector, size) \
 	__drbd_change_sync(peer_device, sector, size, RECORD_RS_FAILED)
 void drbd_al_shrink(struct drbd_device *device);
+int drbd_al_flush_after_shrink(struct drbd_device *device);
 int drbd_al_initialize(struct drbd_device *device, void *buffer);
 
 /* drbd_nl.c */
@@ -3282,7 +3317,8 @@ int conn_send_state_req(struct drbd_connection *connection, int vnr,
 			enum drbd_packet cmd, union drbd_state mask,
 			union drbd_state val);
 int conn_send_twopc_request(struct drbd_connection *connection,
-			    struct twopc_request *request);
+			    struct twopc_request *request,
+			    const struct twopc_state *twopc);
 int drbd_send_peer_ack(struct drbd_connection *connection, u64 mask,
 		       u64 dagtag_sector);
 
