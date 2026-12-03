@@ -1868,9 +1868,9 @@ int conn_send_state_req(struct drbd_connection *connection, int vnr, enum drbd_p
 	return send_command(connection, vnr, cmd, DATA_STREAM);
 }
 
-int conn_send_twopc_request(struct drbd_connection *connection, struct twopc_request *request)
+int conn_send_twopc_request(struct drbd_connection *connection, struct twopc_request *request,
+			    const struct twopc_state *twopc)
 {
-	struct drbd_resource *resource = connection->resource;
 	struct p_twopc_request *p;
 
 	dynamic_drbd_dbg(connection, "Sending %s request for state change %u\n",
@@ -1891,32 +1891,32 @@ int conn_send_twopc_request(struct drbd_connection *connection, struct twopc_req
 		p->u32_target_node_id = cpu_to_be32(request->target_node_id);
 	}
 	p->nodes_to_reach = cpu_to_be64(request->nodes_to_reach);
-	switch (resource->twopc.type) {
+	switch (twopc->type) {
 	case TWOPC_STATE_CHANGE:
 		if (request->cmd == P_TWOPC_PREPARE) {
 			p->_compat_pad = 0;
-			p->mask = cpu_to_be32(resource->twopc.state_change.mask.i);
-			p->val = cpu_to_be32(resource->twopc.state_change.val.i);
+			p->mask = cpu_to_be32(twopc->state_change.mask.i);
+			p->val = cpu_to_be32(twopc->state_change.val.i);
 		} else { /* P_TWOPC_COMMIT */
-			p->primary_nodes = cpu_to_be64(resource->twopc.state_change.primary_nodes);
+			p->primary_nodes = cpu_to_be64(twopc->state_change.primary_nodes);
 			if (request->flags & TWOPC_HAS_REACHABLE &&
 			    connection->agreed_features & DRBD_FF_2PC_V2) {
 				p->reachable_nodes = cpu_to_be64(
-					resource->twopc.state_change.reachable_nodes);
+					twopc->state_change.reachable_nodes);
 			} else {
-				p->mask = cpu_to_be32(resource->twopc.state_change.mask.i);
-				p->val = cpu_to_be32(resource->twopc.state_change.val.i);
+				p->mask = cpu_to_be32(twopc->state_change.mask.i);
+				p->val = cpu_to_be32(twopc->state_change.val.i);
 			}
 		}
 		break;
 	case TWOPC_RESIZE:
 		if (request->cmd == P_TWOPC_PREP_RSZ) {
-			p->user_size = cpu_to_be64(resource->twopc.resize.user_size);
-			p->dds_flags = cpu_to_be16(resource->twopc.resize.dds_flags);
+			p->user_size = cpu_to_be64(twopc->resize.user_size);
+			p->dds_flags = cpu_to_be16(twopc->resize.dds_flags);
 		} else { /* P_TWOPC_COMMIT */
 			p->diskful_primary_nodes =
-				cpu_to_be64(resource->twopc.resize.diskful_primary_nodes);
-			p->exposed_size = cpu_to_be64(resource->twopc.resize.new_size);
+				cpu_to_be64(twopc->resize.diskful_primary_nodes);
+			p->exposed_size = cpu_to_be64(twopc->resize.new_size);
 		}
 	}
 	return send_command(connection, request->vnr, request->cmd, DATA_STREAM | SFLAG_FLUSH);
@@ -3488,7 +3488,7 @@ static int drbd_create_mempools(void)
 		goto Enomem;
 
 	drbd_al_ext_cache = kmem_cache_create(
-		"drbd_al", sizeof(struct lc_element), 0, 0, NULL);
+		"drbd_al", sizeof(struct al_extent), 0, 0, NULL);
 	if (drbd_al_ext_cache == NULL)
 		goto Enomem;
 
@@ -4392,6 +4392,8 @@ struct drbd_peer_device *create_peer_device(struct drbd_device *device, struct d
 	atomic_set(&peer_device->rs_pending_cnt, 0);
 
 	INIT_LIST_HEAD(&peer_device->resync_requests);
+	INIT_LIST_HEAD(&peer_device->rs_wait_flush);
+	atomic_set(&peer_device->rs_wait_flush_sect, 0);
 
 	atomic_set(&peer_device->rs_sect_in, 0);
 	atomic_set(&peer_device->rs_sect_parked, 0);
@@ -4533,6 +4535,8 @@ enum drbd_ret_code drbd_create_device(struct drbd_adm_ctx *adm_ctx, unsigned int
 	INIT_LIST_HEAD(&device->pending_bitmap_work.q);
 
 	timer_setup(&device->md_sync_timer, md_sync_timer_fn, 0);
+	atomic_set(&device->bdev_flush_submitted, 0);
+	atomic_set(&device->bdev_flush_completed, 0);
 	timer_setup(&device->request_timer, request_timer_fn, 0);
 
 	init_waitqueue_head(&device->misc_wait);
