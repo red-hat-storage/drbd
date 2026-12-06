@@ -148,6 +148,8 @@ int drbd_md_flush_backing_dev(struct drbd_device *device)
 {
 	struct drbd_backing_dev *bdev = device->ldev;
 	struct bio *bio;
+	unsigned int seq;
+	int err;
 
 	if (!get_ldev_if_state(device, D_ATTACHING))
 		return -ENODEV;
@@ -161,10 +163,14 @@ int drbd_md_flush_backing_dev(struct drbd_device *device)
 	device->md_io.submit_jif = jiffies;
 	bio->bi_private = device;
 	bio->bi_end_io = drbd_md_endio;
+	seq = atomic_inc_return(&device->bdev_flush_submitted);
 	submit_bio(bio);
 	wait_until_done_or_force_detached(device, bdev, &device->md_io.done);
+	err = device->md_io.error;
+	if (!err)
+		drbd_bdev_flush_done(device, seq);
 	/* ldev_ref_transfer: drbd_md_endio() does put_ldev() and drbd_md_put_buffer() */
-	return device->md_io.error;
+	return err;
 }
 
 int drbd_md_sync_page_io(struct drbd_device *device, struct drbd_backing_dev *bdev,
@@ -222,6 +228,19 @@ bool drbd_al_active(struct drbd_device *device, sector_t sector, unsigned int si
 	return active;
 }
 
+/* Writes to an evicted extent must be stable before the transaction is.
+ * With the meta data on the same disk, the PREFLUSH of the meta data write does that.
+ */
+static bool al_needs_backing_flush(struct drbd_device *device)
+{
+	struct drbd_backing_dev *bdev = device->ldev;
+
+	if (device->resource->write_ordering < WO_BDEV_FLUSH)
+		return false;
+	return bdev->md_bdev->bd_disk != bdev->backing_bdev->bd_disk ||
+		test_bit(MD_NO_FUA, &device->flags);
+}
+
 static
 struct lc_element *_al_get_nonblock(struct drbd_device *device, unsigned int enr)
 {
@@ -250,6 +269,8 @@ struct lc_element *_al_get(struct drbd_device *device, unsigned int enr)
 static bool
 drbd_dax_begin_io_fp(struct drbd_device *device, unsigned int first, unsigned int last)
 {
+	/* The slow path flushes before it persists an eviction */
+	bool may_evict = !al_needs_backing_flush(device);
 	struct lc_element *al_ext;
 	unsigned long flags;
 	unsigned int enr;
@@ -257,7 +278,7 @@ drbd_dax_begin_io_fp(struct drbd_device *device, unsigned int first, unsigned in
 	bool wake = 0;
 
 	for (enr = first; enr <= last; enr++) {
-		al_ext = _al_get(device, enr);
+		al_ext = may_evict ? _al_get(device, enr) : _al_get_nonblock(device, enr);
 		if (!al_ext)
 			goto abort;
 
@@ -361,19 +382,6 @@ static sector_t al_tr_number_to_on_disk_sector(struct drbd_device *device)
 	return device->ldev->md.md_offset + device->ldev->md.al_offset + t;
 }
 
-/* Writes to an evicted extent must be stable before the transaction is.
- * With the meta data on the same disk, the PREFLUSH of the meta data write does that.
- */
-static bool al_needs_backing_flush(struct drbd_device *device)
-{
-	struct drbd_backing_dev *bdev = device->ldev;
-
-	if (device->resource->write_ordering < WO_BDEV_FLUSH)
-		return false;
-	return bdev->md_bdev->bd_disk != bdev->backing_bdev->bd_disk ||
-		test_bit(MD_NO_FUA, &device->flags);
-}
-
 static int __al_write_transaction(struct drbd_device *device, struct al_transaction_on_disk *buffer)
 {
 	struct drbd_bitmap *bm = device->bitmap;
@@ -382,7 +390,8 @@ static int __al_write_transaction(struct drbd_device *device, struct al_transact
 	int i, mx;
 	unsigned int extent_nr;
 	unsigned int crc = 0;
-	bool evicts = false;
+	bool evicts_unflushed = false;
+	unsigned int flushed;
 	int err = 0;
 	ktime_var_for_accounting(start_kt);
 
@@ -393,6 +402,7 @@ static int __al_write_transaction(struct drbd_device *device, struct al_transact
 	i = 0;
 
 	drbd_bm_reset_al_hints(device);
+	flushed = atomic_read(&device->bdev_flush_completed);
 
 	/* Even though no one can start to change this list
 	 * once we set the LC_LOCKED -- from drbd_al_begin_io(),
@@ -412,7 +422,8 @@ static int __al_write_transaction(struct drbd_device *device, struct al_transact
 			start = al_extent_to_bm_bit(bm, e->lc_number);
 			end = al_extent_to_bm_bit(bm, e->lc_number + 1) - 1;
 			drbd_bm_mark_range_for_writeout(device, start, end);
-			evicts = true;
+			if (!flush_seq_before(to_al_extent(e)->flush_seq, flushed))
+				evicts_unflushed = true;
 		}
 		i++;
 	}
@@ -452,7 +463,7 @@ static int __al_write_transaction(struct drbd_device *device, struct al_transact
 	err = drbd_bm_write_hinted(device);
 	if (!err) {
 		ktime_aggregate_delta(device, start_kt, al_mid_kt);
-		if (evicts && al_needs_backing_flush(device) &&
+		if (evicts_unflushed && al_needs_backing_flush(device) &&
 		    drbd_md_flush_backing_dev(device)) {
 			/* a device without a volatile cache completes a flush successfully */
 			err = -EIO;
@@ -566,13 +577,71 @@ static bool al_enable_updates(struct drbd_device *device)
 	return n > 0;
 }
 
+static bool al_evicts_unflushed(struct drbd_device *device)
+{
+	unsigned int flushed = atomic_read(&device->bdev_flush_completed);
+	struct lc_element *e;
+	bool evicts = false;
+
+	spin_lock_irq(&device->al_lock);
+	list_for_each_entry(e, &device->act_log->to_be_changed, list) {
+		if (e->lc_number != LC_FREE &&
+		    !flush_seq_before(to_al_extent(e)->flush_seq, flushed)) {
+			evicts = true;
+			break;
+		}
+	}
+	spin_unlock_irq(&device->al_lock);
+	return evicts;
+}
+
+static int al_flush_backing_dev(struct drbd_device *device)
+{
+	int err;
+
+	if (!drbd_md_get_buffer(device, __func__))
+		return -ENODEV;
+	err = drbd_md_flush_backing_dev(device);
+	drbd_md_put_buffer(device);
+	return err;
+}
+
+/* An AL slot on pmem is stable as soon as it is updated, so flush the
+ * backing device before an update evicts an extent. The transaction lock
+ * keeps others from adding changes that the flush would not cover.
+ */
+static void dax_al_commit_flushed(struct drbd_device *device)
+{
+	bool locked = false;
+
+	wait_event(device->al_wait,
+		   device->act_log->pending_changes == 0 ||
+		   (locked = drbd_al_try_lock_for_transaction(device)));
+	if (!locked)
+		return;
+
+	if (al_evicts_unflushed(device) && al_flush_backing_dev(device)) {
+		drbd_handle_io_error(device, DRBD_WRITE_ERROR);
+		spin_lock_irq(&device->al_lock);
+		lc_committed(device->act_log);
+		spin_unlock_irq(&device->al_lock);
+	} else {
+		drbd_dax_al_begin_io_commit(device);
+	}
+	lc_unlock(device->act_log);
+	wake_up(&device->al_wait);
+}
+
 void drbd_al_begin_io_commit(struct drbd_device *device)
 {
 	bool locked = false;
 
 
 	if (drbd_md_dax_active(device->ldev)) {
-		drbd_dax_al_begin_io_commit(device);
+		if (al_needs_backing_flush(device))
+			dax_al_commit_flushed(device);
+		else
+			drbd_dax_al_begin_io_commit(device);
 		return;
 	}
 
@@ -606,6 +675,13 @@ void drbd_al_begin_io_commit(struct drbd_device *device)
 	}
 }
 
+/* Caller holds a reference on ldev. */
+void drbd_al_enable_now(struct drbd_device *device)
+{
+	if (test_bit(AL_ENABLE_PENDING, &device->flags))
+		drbd_al_begin_io_commit(device);
+}
+
 static bool put_actlog(struct drbd_device *device, unsigned int first, unsigned int last)
 {
 	struct lc_element *extent;
@@ -625,6 +701,7 @@ static bool put_actlog(struct drbd_device *device, unsigned int first, unsigned 
 			drbd_err(device, "al_complete_io() called on inactive extent %u\n", enr);
 			continue;
 		}
+		to_al_extent(extent)->flush_seq = atomic_read(&device->bdev_flush_submitted);
 		if (lc_put(device->act_log, extent) == 0)
 			wake = true;
 	}
@@ -723,6 +800,19 @@ void drbd_al_shrink(struct drbd_device *device)
 	}
 
 	wake_up(&device->al_wait);
+}
+
+/* The on-disk activity log still names the extents that drbd_al_shrink()
+ * removed. Later transactions drop them there, without evicting anything
+ * from the in-memory activity log.
+ */
+int drbd_al_flush_after_shrink(struct drbd_device *device)
+{
+	if (!al_needs_backing_flush(device) || !al_flush_backing_dev(device))
+		return 0;
+
+	drbd_handle_io_error(device, DRBD_WRITE_ERROR);
+	return -EIO;
 }
 
 int drbd_al_initialize(struct drbd_device *device, void *buffer)

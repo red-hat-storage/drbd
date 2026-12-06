@@ -10,7 +10,12 @@ variables:
   # is any kernel below the dialect's v6.13 floor.
   NL_DRBD1_BUILD_IMAGE: lbbuild-dists.at.linbit.com/dc-ubuntu-resolute-amd64:7.0.0-43-generic
   NL_DRBD1_FLOOR_IMAGE: lbbuild-dists.at.linbit.com/dc-debian-trixie-amd64:6.12.35
+  # Build container for check:warnings: a recent kernel's headers.
+  WARNINGS_BUILD_IMAGE: lbbuild-dists.at.linbit.com/dc-ubuntu-resolute-amd64:7.0.0-43-generic
   BUILD_HELPERS_VERSION: f25470fd968061a3353c114c8b7a0ea7eb567b7e
+  # linux-build from the linux-tests project: checkpatch.pl and kernel-doc of
+  # a Linux release on $PATH.
+  LINUX_BUILD_VERSION: 8ccb48bf8972d3b21cfa7cb70d28b305a22e2928
   # we have to change the way GitLab CI clones the repository.
   # by default, it is shallow, which gives us a wrong commit count when
   # we do `git rev-list --count origin/master` below.
@@ -169,21 +174,44 @@ check:check-compat:
   script:
     - make check-compat
 
+# kernel-doc as a W=1 build of the in-tree driver runs it. Kbuild skips it for
+# external modules, so no out-of-tree build here would report these.
+check:kernel-doc:
+  stage: check
+  extends: [ .rules-build ]
+  image: $LINBIT_DOCKER_REGISTRY/linux-build:$LINUX_BUILD_VERSION
+  script:
+    - make kernel-doc
+
+# Build out of tree with W=1 against one recent kernel and fail on any
+# compiler or modpost warning; see misc/check-warnings.sh.
+# (check:kernel-doc covers the kernel-doc check that W=1 skips for external
+# modules.)
+check:warnings:
+  stage: check
+  extends: [ .rules-build ]
+  image: $WARNINGS_BUILD_IMAGE
+  script:
+    # lbbuild containers run as an unprivileged user with passwordless sudo
+    - sudo apt-get update -qq && sudo apt-get install -qq -y --no-install-recommends coccinelle > /dev/null
+    # the image has no git: drbd_buildtag.c takes the revision from here
+    - 'echo "GIT-hash: $CI_COMMIT_SHA" > drbd/.drbd_git_revision'
+    - misc/check-warnings.sh
+  artifacts:
+    when: on_failure
+    paths:
+      - build.log
+    expire_in: 1 week
+
 check:checkpatch.pl:
   stage: check
   rules:
     - if: $CI_MERGE_REQUEST_ID
-  image: docker.io/library/perl:5
-  variables:
-    LINUX_SCRIPTS: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/scripts
+  image: $LINBIT_DOCKER_REGISTRY/linux-build:$LINUX_BUILD_VERSION
   script:
-    - curl -sSfLO $LINUX_SCRIPTS/checkpatch.pl
-    - curl -sSfLO $LINUX_SCRIPTS/spelling.txt
-    - curl -sSfLO $LINUX_SCRIPTS/const_structs.checkpatch
-    - chmod +x checkpatch.pl
     - git fetch --no-tags origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
     - base=$(git merge-base remotes/origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME} HEAD)
-    - CHECKPATCH=./checkpatch.pl misc/checkpatch.sh commits "$base"
+    - misc/checkpatch.sh commits "$base"
 
 check:nl-core-boundary:
   stage: check

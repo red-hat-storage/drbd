@@ -169,6 +169,7 @@ void drbd_endio_write_sec_final(struct drbd_peer_request *peer_req)
 	struct drbd_connection *connection = peer_device->connection;
 	enum drbd_interval_type type;
 	bool disconnecting = false;
+	bool keep_ldev = false;
 	bool do_wake;
 
 	/* if this is a failed barrier request, disable use of barriers,
@@ -213,11 +214,25 @@ void drbd_endio_write_sec_final(struct drbd_peer_request *peer_req)
 	device->writ_cnt += peer_req->i.size >> 9;
 	atomic_inc(&connection->done_ee_cnt);
 	list_add_tail(&peer_req->w.list, &connection->done_ee);
+	if (type == INTERVAL_RESYNC_WRITE && !(peer_req->flags & EE_WAS_ERROR)) {
+		peer_req->flags |= EE_RS_WAIT_FLUSH;
+		peer_req->flush_seq = atomic_read(&device->bdev_flush_submitted);
+		keep_ldev = true;
+	}
 	if (peer_req->i.type == INTERVAL_RESYNC_WRITE && peer_req->flags & EE_TRIM) {
+		struct drbd_peer_request *peer_req_merged;
 		LIST_HEAD(merged);
 		int merged_count;
 
 		merged_count = drbd_unmerge_discard(peer_req, &merged);
+		list_for_each_entry(peer_req_merged, &merged, w.list) {
+			if (!keep_ldev)
+				break;
+			peer_req_merged->flags |= EE_RS_WAIT_FLUSH;
+			peer_req_merged->flush_seq = peer_req->flush_seq;
+			/* ldev_safe: we hold the reference of the main request */
+			atomic_inc(&device->local_cnt);
+		}
 		list_splice_tail(&merged, &connection->done_ee);
 		atomic_add(merged_count, &connection->done_ee_cnt);
 	}
@@ -248,7 +263,9 @@ void drbd_endio_write_sec_final(struct drbd_peer_request *peer_req)
 	if (do_wake || disconnecting)
 		wake_up(&connection->ee_wait);
 
-	put_ldev(device);
+	/* ldev_ref_transfer: an EE_RS_WAIT_FLUSH request does put_ldev in drbd_rs_write_drop() */
+	if (!keep_ldev)
+		put_ldev(device);
 }
 
 /* writes on behalf of the partner, or resync writes,
@@ -745,6 +762,11 @@ int w_resync_timer(struct drbd_work *w, int cancel)
 		if (atomic_read(&peer_device->rs_sect_in) >= peer_device->rs_in_flight) {
 			struct drbd_resource *resource = peer_device->device->resource;
 			unsigned long irq_flags;
+
+			/* No further request ends a discard range collected at the tail.
+			 * In resync_work, this cannot race with make_resync_request().
+			 */
+			drbd_last_resync_request(peer_device, false);
 
 			begin_state_change(resource, &irq_flags, 0);
 			peer_device->resync_active[NEW] = false;
@@ -1444,6 +1466,12 @@ static int make_resync_request(struct drbd_peer_device *peer_device, int cancel)
 		goto skip_request;
 	}
 
+	/* Before drbd_rs_number_requests(): a stopped round leaves the arrived
+	 * sectors to the next round, which measures them over its whole duration.
+	 */
+	if (drbd_rs_c_min_rate_throttle(peer_device))
+		goto skip_request;
+
 	if (connection->agreed_features & DRBD_FF_THIN_RESYNC) {
 		rcu_read_lock();
 		discard_granularity = rcu_dereference(device->ldev->disk_conf)->rs_discard_granularity;
@@ -1503,7 +1531,7 @@ static int make_resync_request(struct drbd_peer_device *peer_device, int cancel)
 		bit = ALIGN_DOWN(bit, bits_per_peer_bit);
 		sector = bm_bit_to_sect(bm, bit);
 
-		if (drbd_rs_c_min_rate_throttle(peer_device)) {
+		if (i > 0 && drbd_rs_c_min_rate_throttle(peer_device)) {
 			peer_device->resync_next_bit = bit;
 			goto request_done;
 		}
@@ -1714,6 +1742,11 @@ static int make_ov_request(struct drbd_peer_device *peer_device, int cancel)
 	if (!get_ldev(device))
 		return 0;
 
+	if (drbd_rs_c_min_rate_throttle(peer_device)) {
+		mod_timer(&peer_device->resync_timer, jiffies + RS_MAKE_REQS_INTV);
+		goto out_ok;
+	}
+
 	bm = device->bitmap;
 	number = drbd_rs_number_requests(peer_device, 0);
 	sector = peer_device->ov_position;
@@ -1736,7 +1769,7 @@ static int make_ov_request(struct drbd_peer_device *peer_device, int cancel)
 		if (stop_sector_reached)
 			break;
 
-		if (drbd_rs_c_min_rate_throttle(peer_device))
+		if (i > 0 && drbd_rs_c_min_rate_throttle(peer_device))
 			break;
 
 		size = bm_block_size(bm);
@@ -3333,6 +3366,22 @@ bool drbd_stable_sync_source_present(struct drbd_peer_device *except_peer_device
 
 static void do_start_resync(struct drbd_peer_device *peer_device)
 {
+	enum drbd_repl_state repl_state = peer_device->repl_state[NOW];
+
+	/* A Behind->SyncTarget or Ahead->SyncSource start can outlive the resync
+	 * it asked for: the postpone condition below is then satisfied by that
+	 * very resync until it ends, and the start fires from Established.
+	 * Retries from drbd_start_resync() (B_RS_H_DONE) may start from other
+	 * states.
+	 */
+	if (!test_bit(B_RS_H_DONE, peer_device->flags) &&
+	    repl_state != L_BEHIND && repl_state != L_AHEAD) {
+		drbd_info(peer_device, "dropping stale start_resync (%s, %lu bits)\n",
+			  drbd_repl_str(repl_state), drbd_bm_total_weight(peer_device));
+		clear_bit(AHEAD_TO_SYNC_SOURCE, peer_device->flags);
+		return;
+	}
+
 	/*
 	 * Postpone resync in any of these situations:
 	 * - There is still activity from a previous resync according to rs_pending_cnt.
@@ -3340,6 +3389,7 @@ static void do_start_resync(struct drbd_peer_device *peer_device)
 	 * - The transition from Ahead to SyncSource if there is any activity on this peer device.
 	 */
 	if (atomic_read(&peer_device->rs_pending_cnt) ||
+			atomic_read(&peer_device->rs_wait_flush_sect) ||
 			peer_device->resync_active[NOW] ||
 			(peer_device->repl_state[NOW] == L_AHEAD &&
 			 atomic_read(&peer_device->unacked_cnt))) {

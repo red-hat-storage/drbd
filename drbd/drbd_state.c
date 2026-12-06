@@ -164,8 +164,6 @@ void drbd_gen_obligation_str(u32 obligation, char *buf, size_t size)
  * attribute.  Moving the state there instead would release the obligation
  * under a running executor, whose exit then no longer matches -- which is why
  * MINTING is not in GEN_OBL_MATERIALIZE_FROM.
- *
- * Data generations start rarely, so log every change at info level.
  */
 bool drbd_gen_obligation_transition(struct drbd_device *device, unsigned int from_states,
 				    enum drbd_gen_obl_state to, u16 reasons, u32 aux)
@@ -206,7 +204,7 @@ bool drbd_gen_obligation_transition(struct drbd_device *device, unsigned int fro
 	spin_unlock_irqrestore(&device->gen_obligation_lock, irq_flags);
 
 	if (new != old)
-		drbd_info(device, "gen-obligation: %s -> %s\n", from_str, to_str);
+		dynamic_drbd_dbg(device, "gen-obligation: %s -> %s\n", from_str, to_str);
 
 	return moved;
 }
@@ -1722,9 +1720,9 @@ static int scnprintf_resync_suspend_flags(char *buffer, size_t size,
 	return b - buffer;
 }
 
-static int scnprintf_io_suspend_flags(char *buffer, size_t size,
-				      struct drbd_resource *resource,
-				      enum which_state which)
+int scnprintf_io_suspend_flags(char *buffer, size_t size,
+			       struct drbd_resource *resource,
+			       enum which_state which)
 {
 	char *b = buffer, *end = buffer + size;
 
@@ -2354,9 +2352,12 @@ allow:
 			nr_negotiating++;
 
 		/* Prevent promote when there is no quorum and
-		 * prevent graceful disconnect/detach that would kill quorum
+		 * prevent graceful disconnect/detach that would kill quorum.
+		 * A quorum loss the lost-peer change reports is left to on-no-quorum.
 		 */
-		if ((role[OLD] == R_SECONDARY || device->have_quorum[OLD]) &&
+		if ((role[OLD] == R_SECONDARY ||
+		     (device->have_quorum[OLD] &&
+		      !(resource->state_change_flags & CS_LOST_PEER))) &&
 		    role[NEW] == R_PRIMARY && !device->have_quorum[NEW]) {
 			struct quorum_info qi;
 
@@ -4985,6 +4986,7 @@ static int w_after_state_change(struct drbd_work *w, int unused)
 		bool *have_quorum = device_state_change->have_quorum;
 		bool effective_disk_size_determined = false;
 		bool device_stable[2], resync_target[2];
+		bool rehandshake = false;
 		bool data_accessible[2];
 		bool all_peer_replication[2];
 		bool resync_finished = false;
@@ -5087,7 +5089,7 @@ static int w_after_state_change(struct drbd_work *w, int unused)
 			union drbd_state new_state =
 				state_change_word(state_change, n_device, n_connection, NEW);
 			bool send_uuids = false, send_state = false;
-			bool cancelled_leg;
+			bool cancelled_leg, outdated_peer;
 
 			/* Send UUIDs again if they changed while establishing the connection */
 			if (repl_state[OLD] == L_OFF && repl_state[NEW] > L_OFF &&
@@ -5331,7 +5333,25 @@ static int w_after_state_change(struct drbd_work *w, int unused)
 			cancelled_leg = repl_state[OLD] == L_PAUSED_SYNC_T &&
 				repl_state[NEW] == L_ESTABLISHED &&
 				(drbd_bm_total_weight(peer_device) || peer_device->dirty_bits);
-			if (((!device_stable[OLD] && device_stable[NEW]) ||
+
+			/* Our disk rose from Inconsistent, or our paused leg toward
+			 * an Outdated peer ended. The peer lifts its Outdated mark
+			 * on a connect, on our GOT_STABLE, or when our disk rises
+			 * from Outdated (sanitize_state()). A rise from Inconsistent
+			 * triggers none of them, and none looks at the bits we hold
+			 * toward the peer. Resync those bits, or let the peer lift
+			 * its mark, from rehandshake_work. It sends no GOT_STABLE.
+			 */
+			outdated_peer = repl_state[NEW] == L_ESTABLISHED &&
+				peer_disk_state[NEW] == D_OUTDATED &&
+				disk_state[NEW] == D_UP_TO_DATE && device_stable[NEW] &&
+				connection->agreed_pro_version >= 110 &&
+				(disk_state[OLD] == D_INCONSISTENT ||
+				 repl_state[OLD] == L_PAUSED_SYNC_T);
+			if (outdated_peer) {
+				set_bit(REHANDSHAKE_OUTDATED, peer_device->flags);
+				rehandshake = true;
+			} else if (((!device_stable[OLD] && device_stable[NEW]) ||
 			     (resync_target[OLD] && !resync_target[NEW] && device_stable[NEW])) &&
 			    (cancelled_leg || !(repl_state[OLD] == L_SYNC_TARGET ||
 						repl_state[OLD] == L_PAUSED_SYNC_T)) &&
@@ -5537,6 +5557,18 @@ static int w_after_state_change(struct drbd_work *w, int unused)
 			/* Got connected to a diskless primary */
 			kref_get(&device->kref);
 			if (!schedule_work(&device->try_get_resynced_work))
+				kref_put(&device->kref, drbd_destroy_device);
+		}
+
+		/* Write the in-core AL now rather than at the next write */
+		if (get_ldev(device)) {
+			drbd_al_enable_now(device);
+			put_ldev(device);
+		}
+
+		if (rehandshake) {
+			kref_get(&device->kref);
+			if (!schedule_work(&device->rehandshake_work))
 				kref_put(&device->kref, drbd_destroy_device);
 		}
 
@@ -5780,7 +5812,7 @@ __cluster_wide_request(struct drbd_resource *resource, struct twopc_request *req
 		else
 			continue;
 
-		err = conn_send_twopc_request(connection, request);
+		err = conn_send_twopc_request(connection, request, &resource->twopc);
 		if (err) {
 			clear_bit(TWOPC_PREPARED, &connection->flags);
 			wake_up(&resource->work.q_wait);
@@ -6088,6 +6120,7 @@ void abort_connect(struct drbd_connection *connection)
 
 static void twopc_phase2(struct drbd_resource *resource,
 			 struct twopc_request *request,
+			 const struct twopc_state *twopc,
 			 u64 reach_immediately)
 {
 	struct drbd_connection *connection;
@@ -6102,7 +6135,7 @@ static void twopc_phase2(struct drbd_resource *resource,
 		/* The peer will not learn the verdict, and nothing else has
 		 * told the state machine that this connection is gone.
 		 */
-		if (conn_send_twopc_request(connection, request))
+		if (conn_send_twopc_request(connection, request, twopc))
 			change_cstate(connection, C_NETWORK_FAILURE, CS_HARD);
 	}
 }
@@ -6213,6 +6246,7 @@ change_cluster_wide_state(bool (*change)(struct change_context *, enum change_ph
 	unsigned long irq_flags;
 	struct twopc_request request;
 	struct twopc_reply *reply = &resource->twopc_reply;
+	struct twopc_state twopc;
 	struct drbd_connection *connection, *target_connection = NULL;
 	enum drbd_state_rv rv;
 	u64 reach_immediately;
@@ -6476,6 +6510,10 @@ retry:
 		}
 	}
 
+	/* Phase 2 may go out after this transaction has ended locally, when
+	 * another one may already have reused resource->twopc.
+	 */
+	twopc = resource->twopc;
 	request.cmd = rv >= SS_SUCCESS ? P_TWOPC_COMMIT : P_TWOPC_ABORT;
 	if (rv < SS_SUCCESS && target_connection)
 		abort_connect(target_connection);
@@ -6487,7 +6525,7 @@ retry:
 		drbd_info(resource, "Retrying cluster-wide state change after %ums\n",
 			  jiffies_to_msecs(timeout));
 		if (have_peers)
-			twopc_phase2(resource, &request, reach_immediately);
+			twopc_phase2(resource, &request, &twopc, reach_immediately);
 		if (target_connection) {
 			kref_debug_put(&target_connection->kref_debug, 8);
 			kref_put(&target_connection->kref, drbd_destroy_connection);
@@ -6511,7 +6549,7 @@ retry:
 
 	if (have_peers && context->change_local_state_last) {
 		set_bit(TWOPC_STATE_CHANGE_PENDING, &resource->flags);
-		twopc_phase2(resource, &request, reach_immediately);
+		twopc_phase2(resource, &request, &twopc, reach_immediately);
 	}
 
 	end_remote_state_change(resource, &irq_flags, context->flags | CS_TWOPC);
@@ -6536,7 +6574,7 @@ retry:
 	}
 
 	if (have_peers && !context->change_local_state_last)
-		twopc_phase2(resource, &request, reach_immediately);
+		twopc_phase2(resource, &request, &twopc, reach_immediately);
 
 	/* If peers accepted the prepare but the connection the change is
 	 * attached to did not (rv == SS_NEED_CONNECTION), have_peers is false
@@ -6546,7 +6584,7 @@ retry:
 	 * other cluster-wide state change in the meantime.
 	 */
 	if (!have_peers && prepared_peers)
-		twopc_phase2(resource, &request, reach_immediately);
+		twopc_phase2(resource, &request, &twopc, reach_immediately);
 
 	if (target_connection) {
 		kref_debug_put(&target_connection->kref_debug, 8);
@@ -6685,7 +6723,7 @@ retry:
 				  jiffies_to_msecs(timeout));
 
 			request.cmd = P_TWOPC_ABORT;
-			twopc_phase2(resource, &request, reach_immediately);
+			twopc_phase2(resource, &request, &resource->twopc, reach_immediately);
 
 			clear_remote_state_change(resource);
 			schedule_timeout_interruptible(timeout);
@@ -6771,7 +6809,7 @@ retry:
 			write_unlock_irq(&resource->state_rwlock);
 			twopc_drain_io(device, READ_AND_WRITE);
 		}
-		twopc_phase2(resource, &request, reach_immediately);
+		twopc_phase2(resource, &request, &resource->twopc, reach_immediately);
 	}
 
 	if (commit_it) {
@@ -7193,7 +7231,8 @@ static enum drbd_state_rv twopc_after_lost_peer(struct drbd_resource *resource,
 		.mask = { },
 		.val = { },
 		.target_node_id = -1,
-		.flags = flags | (resource->res_opts.quorum != QOU_OFF ? CS_FORCE_RECALC : 0),
+		.flags = flags | CS_LOST_PEER |
+			(resource->res_opts.quorum != QOU_OFF ? CS_FORCE_RECALC : 0),
 		.change_local_state_last = false,
 	};
 
