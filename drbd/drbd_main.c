@@ -1868,9 +1868,9 @@ int conn_send_state_req(struct drbd_connection *connection, int vnr, enum drbd_p
 	return send_command(connection, vnr, cmd, DATA_STREAM);
 }
 
-int conn_send_twopc_request(struct drbd_connection *connection, struct twopc_request *request)
+int conn_send_twopc_request(struct drbd_connection *connection, struct twopc_request *request,
+			    const struct twopc_state *twopc)
 {
-	struct drbd_resource *resource = connection->resource;
 	struct p_twopc_request *p;
 
 	dynamic_drbd_dbg(connection, "Sending %s request for state change %u\n",
@@ -1891,32 +1891,32 @@ int conn_send_twopc_request(struct drbd_connection *connection, struct twopc_req
 		p->u32_target_node_id = cpu_to_be32(request->target_node_id);
 	}
 	p->nodes_to_reach = cpu_to_be64(request->nodes_to_reach);
-	switch (resource->twopc.type) {
+	switch (twopc->type) {
 	case TWOPC_STATE_CHANGE:
 		if (request->cmd == P_TWOPC_PREPARE) {
 			p->_compat_pad = 0;
-			p->mask = cpu_to_be32(resource->twopc.state_change.mask.i);
-			p->val = cpu_to_be32(resource->twopc.state_change.val.i);
+			p->mask = cpu_to_be32(twopc->state_change.mask.i);
+			p->val = cpu_to_be32(twopc->state_change.val.i);
 		} else { /* P_TWOPC_COMMIT */
-			p->primary_nodes = cpu_to_be64(resource->twopc.state_change.primary_nodes);
+			p->primary_nodes = cpu_to_be64(twopc->state_change.primary_nodes);
 			if (request->flags & TWOPC_HAS_REACHABLE &&
 			    connection->agreed_features & DRBD_FF_2PC_V2) {
 				p->reachable_nodes = cpu_to_be64(
-					resource->twopc.state_change.reachable_nodes);
+					twopc->state_change.reachable_nodes);
 			} else {
-				p->mask = cpu_to_be32(resource->twopc.state_change.mask.i);
-				p->val = cpu_to_be32(resource->twopc.state_change.val.i);
+				p->mask = cpu_to_be32(twopc->state_change.mask.i);
+				p->val = cpu_to_be32(twopc->state_change.val.i);
 			}
 		}
 		break;
 	case TWOPC_RESIZE:
 		if (request->cmd == P_TWOPC_PREP_RSZ) {
-			p->user_size = cpu_to_be64(resource->twopc.resize.user_size);
-			p->dds_flags = cpu_to_be16(resource->twopc.resize.dds_flags);
+			p->user_size = cpu_to_be64(twopc->resize.user_size);
+			p->dds_flags = cpu_to_be16(twopc->resize.dds_flags);
 		} else { /* P_TWOPC_COMMIT */
 			p->diskful_primary_nodes =
-				cpu_to_be64(resource->twopc.resize.diskful_primary_nodes);
-			p->exposed_size = cpu_to_be64(resource->twopc.resize.new_size);
+				cpu_to_be64(twopc->resize.diskful_primary_nodes);
+			p->exposed_size = cpu_to_be64(twopc->resize.new_size);
 		}
 	}
 	return send_command(connection, request->vnr, request->cmd, DATA_STREAM | SFLAG_FLUSH);
@@ -3488,7 +3488,7 @@ static int drbd_create_mempools(void)
 		goto Enomem;
 
 	drbd_al_ext_cache = kmem_cache_create(
-		"drbd_al", sizeof(struct lc_element), 0, 0, NULL);
+		"drbd_al", sizeof(struct al_extent), 0, 0, NULL);
 	if (drbd_al_ext_cache == NULL)
 		goto Enomem;
 
@@ -4392,6 +4392,8 @@ struct drbd_peer_device *create_peer_device(struct drbd_device *device, struct d
 	atomic_set(&peer_device->rs_pending_cnt, 0);
 
 	INIT_LIST_HEAD(&peer_device->resync_requests);
+	INIT_LIST_HEAD(&peer_device->rs_wait_flush);
+	atomic_set(&peer_device->rs_wait_flush_sect, 0);
 
 	atomic_set(&peer_device->rs_sect_in, 0);
 	atomic_set(&peer_device->rs_sect_parked, 0);
@@ -4533,6 +4535,8 @@ enum drbd_ret_code drbd_create_device(struct drbd_adm_ctx *adm_ctx, unsigned int
 	INIT_LIST_HEAD(&device->pending_bitmap_work.q);
 
 	timer_setup(&device->md_sync_timer, md_sync_timer_fn, 0);
+	atomic_set(&device->bdev_flush_submitted, 0);
+	atomic_set(&device->bdev_flush_completed, 0);
 	timer_setup(&device->request_timer, request_timer_fn, 0);
 
 	init_waitqueue_head(&device->misc_wait);
@@ -4549,6 +4553,7 @@ enum drbd_ret_code drbd_create_device(struct drbd_adm_ctx *adm_ctx, unsigned int
 
 	INIT_WORK(&device->ldev_destroy_work, drbd_ldev_destroy);
 	INIT_WORK(&device->try_get_resynced_work, drbd_try_get_resynced_work_fn);
+	INIT_WORK(&device->rehandshake_work, drbd_rehandshake_work_fn);
 
 	device->vdisk = disk;
 	device->rq_queue = disk->queue;
@@ -5161,8 +5166,39 @@ u64 _drbd_uuid_pull_history(struct drbd_peer_device *peer_device)
 	return first_history_uuid;
 }
 
+static int retired_uuid_pos(struct drbd_md *md, u64 uuid)
+{
+	int i;
+
+	for (i = 0; i < md->retired_count; i++)
+		if ((md->retired_uuids[i] & ~UUID_PRIMARY) == (uuid & ~UUID_PRIMARY))
+			return i;
+	return -1;
+}
+
+/* Record the current UUID as retired, before @val replaces it */
+static void retire_current_uuid(struct drbd_md *md, u64 val)
+{
+	u64 old = md->current_uuid;
+
+	if ((old & ~UUID_PRIMARY) == (val & ~UUID_PRIMARY))
+		return;
+	/* A return to a UUID held before: the record up to here gives no order */
+	if (retired_uuid_pos(md, val) != -1)
+		md->retired_count = 0;
+	if ((old & ~UUID_PRIMARY) == 0 || old == UUID_JUST_CREATED)
+		return;
+	if (md->retired_count == ARRAY_SIZE(md->retired_uuids)) {
+		md->retired_count--;
+		memmove(&md->retired_uuids[0], &md->retired_uuids[1],
+			md->retired_count * sizeof(md->retired_uuids[0]));
+	}
+	md->retired_uuids[md->retired_count++] = old;
+}
+
 static void __drbd_uuid_set_current(struct drbd_device *device, u64 val)
 {
+	retire_current_uuid(&device->ldev->md, val);
 	drbd_md_mark_dirty(device);
 	if (device->resource->role[NOW] == R_PRIMARY)
 		val |= UUID_PRIMARY;
@@ -6225,6 +6261,7 @@ u64 drbd_uuid_resync_finished(struct drbd_peer_device *peer_device)
 	int i;
 	u64 ss_nz_bm; /* sync_source has non zero bitmap for. expressed as nodemask */
 	u64 pwcu; /* peers with current uuid */
+	u64 behind, in_sync;
 	u64 newer;
 
 	spin_lock_irqsave(&device->ldev->md.uuid_lock, flags);
@@ -6241,7 +6278,14 @@ u64 drbd_uuid_resync_finished(struct drbd_peer_device *peer_device)
 	ss_nz_bm = __test_bitmap_slots_of_peer(peer_device);
 	pwcu = peers_with_current_uuid(device, peer_device->current_uuid);
 
-	newer = __set_bitmap_slots(device, peer_device->rs_start_uuid, ss_nz_bm & ~pwcu);
+	/* A peer without a bitmap UUID was in sync with us up to now. That is
+	 * no longer the generation of rs_start_uuid when another resync
+	 * finished while this one was paused.
+	 */
+	behind = ss_nz_bm & ~pwcu;
+	in_sync = behind & ~__test_bitmap_slots(device);
+	newer = __set_bitmap_slots(device, drbd_current_uuid(device), in_sync);
+	newer |= __set_bitmap_slots(device, peer_device->rs_start_uuid, behind & ~in_sync);
 	__set_bitmap_slots(device, 0, ~ss_nz_bm | pwcu);
 	__drbd_uuid_set_current(device, peer_device->current_uuid);
 	spin_unlock_irqrestore(&device->ldev->md.uuid_lock, flags);
@@ -6544,6 +6588,40 @@ found:
 	return modified;
 }
 
+/* The peer reports a current UUID this node has left since. If this node held
+ * the bitmap UUID of the peer's slot before that UUID, the bits of the slot
+ * cover what the peer lacks: name the UUID the peer holds, keep the bits.
+ */
+static bool advance_bitmap_uuid(struct drbd_peer_device *peer_device)
+{
+	struct drbd_device *device = peer_device->device;
+	struct drbd_md *md = &device->ldev->md;
+	struct drbd_peer_md *peer_md = &md->peers[peer_device->node_id];
+	const int my_node_id = device->resource->res_opts.node_id;
+	u64 previous = peer_md->bitmap_uuid;
+	int slot_pos, peer_pos;
+
+	if (peer_device->repl_state[NOW] < L_ESTABLISHED ||
+	    peer_device->bitmap_uuids[my_node_id] != 0 ||
+	    (peer_device->uuid_flags & UUID_FLAG_SYNC_TARGET) ||
+	    (peer_device->comm_uuid_flags & UUID_FLAG_SYNC_TARGET))
+		return false;
+
+	slot_pos = retired_uuid_pos(md, previous);
+	peer_pos = retired_uuid_pos(md, peer_device->current_uuid);
+	if (slot_pos == -1 || peer_pos <= slot_pos)
+		return false;
+
+	/* Not drbd_set_peer_bitmap_uuid(): the dagtag still says where the bits start */
+	peer_md->bitmap_uuid = md->retired_uuids[peer_pos];
+	_drbd_uuid_push_history(device, previous);
+	drbd_md_mark_dirty(device);
+	drbd_info(peer_device, "Advanced bitmap UUID from %016llX to %016llX\n",
+		  (unsigned long long)previous,
+		  (unsigned long long)peer_md->bitmap_uuid);
+	return true;
+}
+
 int drbd_uuid_detect_finished_resyncs(struct drbd_peer_device *peer_device)
 {
 	u64 peer_current_uuid = peer_device->current_uuid & ~UUID_PRIMARY;
@@ -6552,6 +6630,7 @@ int drbd_uuid_detect_finished_resyncs(struct drbd_peer_device *peer_device)
 	const int my_node_id = device->resource->res_opts.node_id;
 	bool write_bm = false;
 	bool filled = false;
+	bool advanced = false;
 	bool current_equal;
 	int node_id, ret;
 	int err = 0;
@@ -6672,7 +6751,12 @@ int drbd_uuid_detect_finished_resyncs(struct drbd_peer_device *peer_device)
 		else if (ret)
 			write_bm = true;
 	}
+	if (!err && !current_equal)
+		advanced = advance_bitmap_uuid(peer_device);
 	spin_unlock_irq(&device->ldev->md.uuid_lock);
+
+	if (advanced && !write_bm && !filled)
+		drbd_propagate_uuids(device, ~NODE_MASK(peer_device->node_id));
 
 	if (write_bm || filled) {
 		u64 to_nodes = filled ? -1 : ~NODE_MASK(peer_device->node_id);

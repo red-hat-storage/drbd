@@ -332,18 +332,21 @@ static void drbd_req_done(struct drbd_request *req)
 			if (!(req->net_rq_state[peer_device->node_id] & RQ_NET_PENDING_OOS))
 				continue;
 
-			if (s & RQ_POSTPONED) {
-				drbd_err(device, "%s: Logic BUG RQ_NET_PENDING_OOS|RQ_POSTPONED\n",
-						__func__);
-				continue;
-			}
-
 			/*
 			 * As an optimization, we only send out-of-sync if we
 			 * set some bit for this peer. If we are not
 			 * replicating to this peer and the same block(s) are
 			 * overwritten several times, the peer only needs to be
 			 * informed of the first change.
+			 *
+			 * A write a sync target answered with P_RETRY_WRITE
+			 * (RQ_POSTPONED) takes the same path: it may have set
+			 * bits above, and then its retry finds them set and
+			 * skips the notification. The out-of-sync send does
+			 * not use master_bio, which by then belongs to the
+			 * retry. Leaving this peer unresolved would hold
+			 * oos_send_ref, and with it every later write, until
+			 * this peer disconnects.
 			 */
 			if (peer_device->bitmap_index != -1 &&
 					test_bit(peer_device->bitmap_index, &modified_mask))
@@ -1243,6 +1246,21 @@ void drbd_peer_maybe_confirm_rotated_gen(struct drbd_peer_device *peer_device,
 		clear_bit(CURRENT_UUID_UNCONFIRMED, peer_device->flags);
 }
 
+/*
+ * While I/O is suspended, a write made progress towards a peer that may wait
+ * for our answer to its flush request: see drbd_check_flush_dagtag_reached().
+ */
+static void recheck_flush_answer(struct drbd_connection *connection)
+{
+	struct drbd_resource *resource = connection->resource;
+
+	lockdep_assert_held(&resource->state_rwlock);
+
+	if (resource->cached_susp && READ_ONCE(connection->flush_sequence) &&
+	    connection->cstate[NOW] == C_CONNECTED)
+		queue_work(connection->ack_sender, &connection->peer_ack_work);
+}
+
 /* obviously this could be coded as many single functions
  * instead of one huge switch,
  * or by putting the code directly in the respective locations
@@ -1427,6 +1445,7 @@ void __req_mod(struct drbd_request *req, enum drbd_req_event what,
 				     RQ_NET_SENT|RQ_NET_OK);
 		else
 			mod_rq_state(req, m, peer_device, RQ_NET_QUEUED, RQ_NET_SENT);
+		recheck_flush_answer(peer_device->connection);
 		/* It is still not yet RQ_NET_DONE until the
 		 * corresponding epoch barrier got acked as well,
 		 * so we know what to dirty on connection loss. */
@@ -1488,9 +1507,11 @@ ack_common:
 			 */
 			mod_rq_state(req, m, peer_device, RQ_NET_PENDING,
 				     RQ_NET_OK | RQ_COMPLETION_SUSP | RQ_UNCONF_GEN);
+			recheck_flush_answer(peer_device->connection);
 			break;
 		}
 		mod_rq_state(req, m, peer_device, RQ_NET_PENDING, RQ_NET_OK);
+		recheck_flush_answer(peer_device->connection);
 		break;
 
 	case NEG_ACKED:
