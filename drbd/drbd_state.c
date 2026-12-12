@@ -2076,10 +2076,16 @@ static void __calc_quorum_no_disk(struct drbd_device *device, struct quorum_deta
 
 		if (disk_state == D_UP_TO_DATE && test_bit(PEER_QUORATE, peer_device->flags))
 			qd->quorate_peers++;
-
-
 	}
 	rcu_read_unlock();
+
+	/* A diskless node has quorum only through its disk peers. While no connected
+	 * UpToDate peer reports quorum, nodes that left are unknown, not quorumless.
+	 */
+	if (qd->up_to_date && !qd->quorate_peers) {
+		qd->unknown += qd->quorumless;
+		qd->quorumless = 0;
+	}
 }
 
 /*
@@ -2204,6 +2210,54 @@ static bool peer_behind_exposed_data(struct drbd_peer_device *peer_device)
 		peer_device->disk_state[NEW] > D_INCONSISTENT &&
 		(peer_device->current_uuid & ~UUID_PRIMARY) != exposed &&
 		peer_data_is_ancestor_of_mine(peer_device);
+}
+
+/* invalidate or invalidate-remote, here or on a peer. From Established,
+ * StartingSync is always one of them. WFBitMap is one only as a cluster-wide
+ * state change: CS_CLUSTER_WIDE where it starts, CS_PREPARE where a peer asks
+ * for it. A handshake gets to WFBitMap with a local state change.
+ */
+static bool starts_resync_on_request(struct drbd_peer_device *peer_device)
+{
+	enum chg_state_flags flags = peer_device->device->resource->state_change_flags;
+	enum drbd_repl_state *repl_state = peer_device->repl_state;
+
+	if (repl_state[OLD] != L_ESTABLISHED)
+		return false;
+	if (repl_state[NEW] == L_STARTING_SYNC_S || repl_state[NEW] == L_STARTING_SYNC_T)
+		return true;
+	return (repl_state[NEW] == L_WF_BITMAP_S || repl_state[NEW] == L_WF_BITMAP_T) &&
+		(flags & (CS_CLUSTER_WIDE | CS_PREPARE));
+}
+
+/* A graceful disconnect or detach, here or on a peer, or a requested resync
+ * start. A quorum loss without one of these happened before this state change;
+ * refusing it would only hide it.
+ * A peer's graceful disconnect reaches us as C_TEAR_DOWN; a connection loss
+ * is a hard state change and does not get here.
+ */
+static bool removes_a_vote_on_request(struct drbd_device *device)
+{
+	enum drbd_disk_state *disk_state = device->disk_state;
+	struct drbd_peer_device *peer_device;
+
+	if (disk_state[OLD] > D_DETACHING && disk_state[NEW] == D_DETACHING)
+		return true;
+
+	for_each_peer_device_rcu(peer_device, device) {
+		enum drbd_conn_state *cstate = peer_device->connection->cstate;
+		enum drbd_disk_state *peer_disk_state = peer_device->disk_state;
+
+		if (cstate[OLD] >= C_CONNECTED &&
+		    (cstate[NEW] == C_DISCONNECTING || cstate[NEW] == C_TEAR_DOWN))
+			return true;
+		if (starts_resync_on_request(peer_device))
+			return true;
+		if (cstate[NEW] >= C_CONNECTED && peer_disk_state[OLD] >= D_INCONSISTENT &&
+		    (peer_disk_state[NEW] == D_DETACHING || peer_disk_state[NEW] == D_DISKLESS))
+			return true;
+	}
+	return false;
 }
 
 static enum drbd_state_rv __is_valid_soft_transition(struct drbd_resource *resource)
@@ -2352,13 +2406,15 @@ allow:
 			nr_negotiating++;
 
 		/* Prevent promote when there is no quorum and
-		 * prevent graceful disconnect/detach that would kill quorum.
-		 * A quorum loss the lost-peer change reports is left to on-no-quorum.
+		 * prevent a graceful disconnect, a detach or a requested resync
+		 * that would kill quorum. Any other quorum loss, the lost-peer
+		 * change's among them, is left to on-no-quorum.
 		 */
-		if ((role[OLD] == R_SECONDARY ||
+		if (role[NEW] == R_PRIMARY && !device->have_quorum[NEW] &&
+		    (role[OLD] == R_SECONDARY ||
 		     (device->have_quorum[OLD] &&
-		      !(resource->state_change_flags & CS_LOST_PEER))) &&
-		    role[NEW] == R_PRIMARY && !device->have_quorum[NEW]) {
+		      !(resource->state_change_flags & CS_LOST_PEER) &&
+		      removes_a_vote_on_request(device)))) {
 			struct quorum_info qi;
 
 			calc_quorum(device, &qi);
@@ -3249,7 +3305,7 @@ static void update_members(struct drbd_resource *resource)
 	/* In case I am 2PC target of a connect or non-graceful disconnect */
 	for_each_connection(connection, resource) {
 		enum drbd_conn_state *cstate = connection->cstate;
-		const int peer_node_mask = NODE_MASK(connection->peer_node_id);
+		const u64 peer_node_mask = NODE_MASK(connection->peer_node_id);
 
 		/* add a fresh connection to the members */
 		if (cstate[OLD] < C_CONNECTED && cstate[NEW] == C_CONNECTED)
@@ -7707,12 +7763,14 @@ bool drbd_res_data_accessible(struct drbd_resource *resource)
 	struct drbd_device *device;
 	int vnr;
 
+	rcu_read_lock();
 	idr_for_each_entry(&resource->devices, device, vnr) {
 		if (drbd_data_accessible(device, NOW)) {
 			data_accessible = true;
 			break;
 		}
 	}
+	rcu_read_unlock();
 
 	return data_accessible;
 }
