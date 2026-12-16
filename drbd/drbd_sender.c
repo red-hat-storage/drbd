@@ -152,6 +152,8 @@ int drbd_unmerge_discard(struct drbd_peer_request *peer_req_main, struct list_he
 		if (!drbd_peer_request_is_merged(peer_req, main_sector, main_sector_end))
 			break;
 
+		/* The merged discard covered this request: so did its failure. */
+		peer_req->flags |= peer_req_main->flags & EE_WAS_ERROR;
 		merged_count++;
 		list_add_tail(&peer_req->w.list, list);
 	}
@@ -949,7 +951,8 @@ static int drbd_rs_controller(struct drbd_peer_device *peer_device, u64 sect_in,
 		} else {
 			u64 tmp = sect_in * pdc->c_delay_target * NSEC_PER_SEC;
 
-			do_div(tmp, (duration_ns * 10));
+			/* duration_ns * 10 can exceed 32 bits: no do_div() */
+			tmp = div64_u64(tmp, duration_ns * 10);
 			want = tmp;
 		}
 	}
@@ -1785,8 +1788,8 @@ static int make_ov_request(struct drbd_peer_device *peer_device, int cancel)
 					       REQ_NO_BIO);
 		if (!peer_req) {
 			drbd_err(device, "Could not allocate online verify request\n");
-			put_ldev(device);
-			return 0;
+			/* correct rs_in_flight and retry after the delay */
+			break;
 		}
 
 		peer_req->i.size = size;
@@ -2600,8 +2603,6 @@ int w_e_end_ov_req(struct drbd_work *w, int cancel)
 	if (dagtag_result.err)
 		goto out;
 
-	set_bit(INTERVAL_READY_TO_SEND, &peer_req->i.flags);
-
 	digest_size = crypto_shash_digestsize(peer_device->connection->verify_tfm);
 	/* FIXME if this allocation fails, online verify will not terminate! */
 	digest = drbd_prepare_drequest_csum(peer_req, cmd, digest_size,
@@ -2624,6 +2625,9 @@ int w_e_end_ov_req(struct drbd_work *w, int cancel)
 	drbd_peer_req_strip_bio(peer_req);
 
 	inc_rs_pending(peer_device);
+
+	/* After setting this, got_OVResult() can find and free peer_req. */
+	set_bit(INTERVAL_READY_TO_SEND, &peer_req->i.flags);
 
 	err = drbd_send_command(peer_device, cmd, DATA_STREAM);
 	if (err)
@@ -3265,9 +3269,11 @@ void drbd_abandon_wf_bitmap_t(struct drbd_connection *connection)
 	struct drbd_peer_device *peer_device;
 	int vnr;
 
+	rcu_read_lock();
 	idr_for_each_entry(&connection->peer_devices, peer_device, vnr)
 		if (peer_device->repl_state[NOW] == L_WF_BITMAP_T)
 			clear_bit(RECONCILIATION_RESYNC, peer_device->flags);
+	rcu_read_unlock();
 }
 
 static void check_wf_bitmap_t(struct drbd_peer_device *peer_device)

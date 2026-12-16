@@ -818,11 +818,14 @@ static bool after_primary_lost_events_settled(struct drbd_resource *resource)
 static long drbd_max_ping_timeout(struct drbd_resource *resource)
 {
 	struct drbd_connection *connection;
+	struct drbd_net_conf *nc;
 	long ping_timeout = 0;
 
 	rcu_read_lock();
-	for_each_connection_rcu(connection, resource)
-		ping_timeout = max(ping_timeout, (long) connection->transport.net_conf->ping_timeo);
+	for_each_connection_rcu(connection, resource) {
+		nc = rcu_dereference(connection->transport.net_conf);
+		ping_timeout = max_t(long, ping_timeout, nc->ping_timeo);
+	}
 	rcu_read_unlock();
 
 	return ping_timeout;
@@ -1644,6 +1647,15 @@ drbd_determine_dev_size(struct drbd_device *device, sector_t peer_current_size,
 		 * whole cluster would refuse a size everyone agreed to.
 		 */
 		size = peer_current_size;
+		/* This node answered the prepare with its limit; a commit
+		 * beyond it would put the meta data inside the device.
+		 */
+		if (size > drbd_get_max_capacity(device, device->ldev, false)) {
+			drbd_err(device, "Committed size %llus exceeds the backing device\n",
+				 (unsigned long long)size);
+			rv = DS_ERROR_SPACE_MD;
+			goto err_out;
+		}
 	} else {
 		size = drbd_new_dev_size(device, 0, u_size, flags);
 	}
@@ -2586,7 +2598,8 @@ int drbd_adm_disk_opts(struct drbd_adm_ctx *adm_ctx)
 	}
 
 	mutex_lock(&resource->conf_update);
-	old_disk_conf = device->ldev->disk_conf;
+	old_disk_conf = rcu_dereference_protected(device->ldev->disk_conf,
+						  lockdep_is_held(&resource->conf_update));
 	*new_disk_conf = *old_disk_conf;
 	if (adm_ctx->set_defaults)
 		drbd_set_disk_conf_defaults(new_disk_conf);
@@ -2855,7 +2868,8 @@ static int clear_peer_slot(struct drbd_device *device, int peer_node_id, u32 md_
 		return -ENODEV;
 
 	peer_md = &device->ldev->md.peers[peer_node_id];
-	free_bitmap_slot = test_bit(__MDF_HAVE_BITMAP, &peer_md->flags);
+	/* Not MDF_HAVE_BITMAP: a peer with "bitmap no" keeps its slot on disk. */
+	free_bitmap_slot = peer_md->bitmap_index != -1;
 	if (free_bitmap_slot) {
 		drbd_suspend_io(device, WRITE_ONLY);
 
@@ -2967,7 +2981,7 @@ void drbd_backing_dev_free(struct drbd_device *device, struct drbd_backing_dev *
 			  ldev->md_bdev != ldev->backing_bdev);
 	close_backing_dev(device, ldev->backing_bdev_file, true);
 
-	kfree(ldev->disk_conf);
+	kfree(rcu_dereference_protected(ldev->disk_conf, 1));
 	kfree(ldev);
 }
 
@@ -3082,6 +3096,8 @@ static int check_activity_log_stripe_size(struct drbd_device *device, struct drb
 	if (al_size_4k < (32768 >> 9)/8)
 		goto err;
 
+	md->al_stripes = al_stripes;
+	md->al_stripe_size_4k = al_stripe_size_4k;
 	md->al_size_4k = al_size_4k;
 
 	return 0;
@@ -3359,6 +3375,23 @@ static void repair_day0_slots(struct drbd_device *device, struct drbd_md *md)
 			  nodes, (unsigned long long)day0_uuid);
 }
 
+/* No node tracks itself, so its own slot holds no bitmap UUID. A tool that
+ * wrote meta data before the node id was known (drbdmeta set-gi --node-id
+ * <self>) can have put one there. The node then reports it to its peers in
+ * its own slot, and a sync source waits for that slot to read 0 before it
+ * declares the resync finished.
+ */
+static void clear_own_slot(struct drbd_device *device, struct drbd_md *md, int my_node_id)
+{
+	struct drbd_peer_md *peer_md = &md->peers[my_node_id];
+
+	if (!peer_md->bitmap_uuid)
+		return;
+	drbd_warn(device, "Own peer slot (node %d) held bitmap UUID %016llX; cleared it\n",
+		  my_node_id, (unsigned long long)peer_md->bitmap_uuid);
+	drbd_set_peer_bitmap_uuid(peer_md, 0, 0);
+}
+
 static void decode_magic(struct meta_data_on_disk_9 *on_disk, u32 *magic, u32 *flags)
 {
 	/* magic and flags are in at the same offsets in 8.4 and 9 */
@@ -3401,8 +3434,15 @@ int drbd_md_decode(struct drbd_adm_ctx *adm_ctx,
 	if (magic == DRBD_MD_MAGIC_09) {
 		clear_bit(LEGACY_84_MD, &device->flags);
 		decode_md_9(buffer, &bdev->md);
+		if (bdev->md.node_id != -1 && bdev->md.node_id != my_node_id) {
+			drbd_err_and_skb_info(adm_ctx,
+					      "ambiguous node id: meta-data: %d, config: %d\n",
+					      bdev->md.node_id, my_node_id);
+			goto err;
+		}
 		distrust_unsupported_peer_flags(device, &bdev->md);
 		drop_divergence_flag_without_bitmap(&bdev->md);
+		clear_own_slot(device, &bdev->md, my_node_id);
 		repair_day0_slots(device, &bdev->md);
 	} else {
 		if (!device->resource->res_opts.drbd8_compat_mode) {
@@ -3434,12 +3474,6 @@ int drbd_md_decode(struct drbd_adm_ctx *adm_ctx,
 		goto err;
 	if (check_offsets_and_sizes(device, bdev))
 		goto err;
-
-	if (bdev->md.node_id != -1 && bdev->md.node_id != my_node_id) {
-		drbd_err_and_skb_info(adm_ctx, "ambiguous node id: meta-data: %d, config: %d\n",
-			bdev->md.node_id, my_node_id);
-		goto err;
-	}
 
 	for (i = 0; i < DRBD_NODE_ID_MAX; i++) {
 		struct drbd_peer_md *peer_md = &bdev->md.peers[i];
@@ -3502,7 +3536,8 @@ static int drbd_md_read(struct drbd_adm_ctx *adm_ctx, struct drbd_backing_dev *b
 
 	/* First, figure out where our meta data superblock is located,
 	 * and read it. */
-	bdev->md.meta_dev_idx = bdev->disk_conf->meta_dev_idx;
+	/* @bdev is not published yet. */
+	bdev->md.meta_dev_idx = rcu_dereference_protected(bdev->disk_conf, 1)->meta_dev_idx;
 	bdev->md.md_offset = drbd_md_ss(bdev);
 	/* Even for (flexible or indexed) external meta data,
 	 * initially restrict us to the 4k superblock for now.
@@ -3583,7 +3618,7 @@ int drbd_adm_attach(struct drbd_adm_ctx *adm_ctx)
 	struct drbd_bitmap *bitmap = NULL; /* unpublished until bm_pages is wired up */
 	bool published_bitmap = false;
 	sector_t backing_disk_max_sectors;
-	struct drbd_disk_conf *new_disk_conf = NULL;
+	struct drbd_disk_conf *new_disk_conf = NULL, *disk_conf;
 	enum drbd_state_rv rv;
 	struct drbd_peer_device *peer_device;
 	unsigned int slots_needed = 0;
@@ -3610,7 +3645,7 @@ int drbd_adm_attach(struct drbd_adm_ctx *adm_ctx)
 		retcode = ERR_NOMEM;
 		goto fail;
 	}
-	nbc->disk_conf = new_disk_conf;
+	RCU_INIT_POINTER(nbc->disk_conf, new_disk_conf);
 
 	drbd_set_disk_conf_defaults(new_disk_conf);
 	err = drbd_adm_overlay_disk_conf(adm_ctx, new_disk_conf);
@@ -3718,7 +3753,8 @@ int drbd_adm_attach(struct drbd_adm_ctx *adm_ctx)
 		/* at least one MB, otherwise it does not make sense */
 		min_md_device_sectors = (2<<10);
 	} else {
-		min_md_device_sectors = (128 << 20 >> 9) * (new_disk_conf->meta_dev_idx + 1);
+		min_md_device_sectors =
+			(128 << 20 >> 9) * ((sector_t)new_disk_conf->meta_dev_idx + 1);
 	}
 
 	if (drbd_get_capacity(nbc->md_bdev) < min_md_device_sectors) {
@@ -3891,8 +3927,14 @@ int drbd_adm_attach(struct drbd_adm_ctx *adm_ctx)
 	mutex_unlock(&resource->conf_update);
 	have_conf_update = false;
 
+	/* Replacing disk_conf takes adm_mutex or get_ldev(), which fails while
+	 * the disk is attaching.
+	 */
+	disk_conf = rcu_dereference_protected(device->ldev->disk_conf,
+					      lockdep_is_held(&resource->adm_mutex));
+
 	lock_all_resources();
-	retcode = drbd_resync_after_valid(device, device->ldev->disk_conf->resync_after);
+	retcode = drbd_resync_after_valid(device, disk_conf->resync_after);
 	if (retcode != NO_ERROR) {
 		unlock_all_resources();
 		goto force_diskless_dec;
@@ -3900,8 +3942,7 @@ int drbd_adm_attach(struct drbd_adm_ctx *adm_ctx)
 
 	/* Reset the "barriers don't work" bits here, then force meta data to
 	 * be written, to ensure we determine if barriers are supported. */
-	assign_bit(MD_NO_FUA, &device->flags,
-		   !device->ldev->disk_conf->md_flushes);
+	assign_bit(MD_NO_FUA, &device->flags, !disk_conf->md_flushes);
 
 	drbd_resync_after_changed(device);
 	drbd_bump_write_ordering(resource, device->ldev, WO_BIO_BARRIER);
@@ -3909,11 +3950,11 @@ int drbd_adm_attach(struct drbd_adm_ctx *adm_ctx)
 
 	/* Prevent shrinking of consistent devices ! */
 	{
-	unsigned long long nsz = drbd_new_dev_size(device, 0, device->ldev->disk_conf->disk_size, 0);
+	unsigned long long nsz = drbd_new_dev_size(device, 0, disk_conf->disk_size, 0);
 	unsigned long long eff = device->ldev->md.effective_size;
 
 	if (drbd_md_test_flag(device->ldev, MDF_CONSISTENT) && nsz < eff) {
-		if (nsz == device->ldev->disk_conf->disk_size) {
+		if (nsz == disk_conf->disk_size) {
 			drbd_warn(device, "truncating a consistent device during attach (%llu < %llu)\n", nsz, eff);
 		} else {
 			drbd_warn(device, "refusing to truncate a consistent device (%llu < %llu)\n", nsz, eff);
@@ -4387,6 +4428,10 @@ static enum drbd_ret_code
 _check_net_options(struct drbd_connection *connection, struct drbd_net_conf *old_net_conf,
 		   struct drbd_net_conf *new_net_conf)
 {
+	if (new_net_conf->wire_protocol < DRBD_PROT_A ||
+	    new_net_conf->wire_protocol > DRBD_PROT_C)
+		return ERR_INVALID_REQUEST;
+
 	if (old_net_conf && connection->cstate[NOW] == C_CONNECTED && connection->agreed_pro_version < 100) {
 		if (new_net_conf->wire_protocol != old_net_conf->wire_protocol)
 			return ERR_NEED_APV_100;
@@ -4554,7 +4599,9 @@ int drbd_adm_net_opts(struct drbd_adm_ctx *adm_ctx)
 	mutex_lock(&connection->resource->conf_update);
 	mutex_lock(&connection->mutex[DATA_STREAM]);
 	transport = &connection->transport;
-	old_net_conf = transport->net_conf;
+	old_net_conf =
+		rcu_dereference_protected(transport->net_conf,
+					  lockdep_is_held(&connection->resource->conf_update));
 
 	if (!old_net_conf) {
 		drbd_adm_msg(adm_ctx, "%s", "net conf missing, try connect");
@@ -4718,7 +4765,9 @@ int drbd_adm_peer_device_opts(struct drbd_adm_ctx *adm_ctx)
 	if (!new_peer_device_conf)
 		goto fail;
 
-	old_peer_device_conf = peer_device->conf;
+	old_peer_device_conf =
+		rcu_dereference_protected(peer_device->conf,
+					  lockdep_is_held(&adm_ctx->resource->conf_update));
 	*new_peer_device_conf = *old_peer_device_conf;
 	if (adm_ctx->set_defaults)
 		drbd_set_peer_device_conf_defaults(new_peer_device_conf);
@@ -4828,7 +4877,7 @@ int drbd_create_peer_device_default_config(struct drbd_peer_device *peer_device)
 	if (err)
 		return err;
 
-	peer_device->conf = conf;
+	RCU_INIT_POINTER(peer_device->conf, conf);
 
 	return 0;
 }
@@ -4984,6 +5033,7 @@ static enum drbd_ret_code drbd_check_conn_name(struct drbd_resource *resource, c
 {
 	struct drbd_connection *connection;
 	enum drbd_ret_code retcode = NO_ERROR;
+	struct drbd_net_conf *nc;
 	const char *tmp_name;
 
 	retcode = drbd_check_name_str(new_name, drbd_strict_names);
@@ -4992,9 +5042,10 @@ static enum drbd_ret_code drbd_check_conn_name(struct drbd_resource *resource, c
 	rcu_read_lock();
 	for_each_connection_rcu(connection, resource) {
 		/* is this even possible? */
-		if (!connection->transport.net_conf)
+		nc = rcu_dereference(connection->transport.net_conf);
+		if (!nc)
 			continue;
-		tmp_name = connection->transport.net_conf->name;
+		tmp_name = nc->name;
 		if (!tmp_name)
 			continue;
 		if (strcmp(tmp_name, new_name))
@@ -5172,7 +5223,8 @@ static int adm_new_connection(struct drbd_adm_ctx *adm_ctx)
 	write_unlock_irq(&adm_ctx->resource->state_rwlock);
 
 	transport = &connection->transport;
-	old_net_conf = transport->net_conf;
+	old_net_conf = rcu_dereference_protected(transport->net_conf,
+						 lockdep_is_held(&adm_ctx->resource->conf_update));
 	if (old_net_conf) {
 		retcode = ERR_NET_CONFIGURED;
 		goto unlock_fail_free_connection;
@@ -5577,6 +5629,11 @@ adm_del_path(struct drbd_adm_ctx *adm_ctx)
 	if (err) {
 		drbd_adm_msg_overlay_error(adm_ctx, err);
 		return ERR_MANDATORY_TAG;
+	}
+
+	if (!(pp.my_addr_len && pp.peer_addr_len)) {
+		drbd_adm_msg(adm_ctx, "%s", "connection endpoint(s) missing");
+		return ERR_INVALID_REQUEST;
 	}
 
 	list_for_each_entry(path, &transport->paths, list)
@@ -6141,7 +6198,9 @@ int drbd_adm_resize(struct drbd_adm_ctx *adm_ctx)
 
 	if (new_disk_conf) {
 		mutex_lock(&device->resource->conf_update);
-		old_disk_conf = device->ldev->disk_conf;
+		old_disk_conf =
+			rcu_dereference_protected(device->ldev->disk_conf,
+						  lockdep_is_held(&device->resource->conf_update));
 		*new_disk_conf = *old_disk_conf;
 		new_disk_conf->disk_size = (sector_t)rs.resize_size;
 		rcu_assign_pointer(device->ldev->disk_conf, new_disk_conf);
@@ -6303,7 +6362,7 @@ static enum drbd_state_rv invalidate_no_resync(struct drbd_device *device)
 	begin_state_change(resource, &irq_flags, CS_VERBOSE);
 	for_each_connection(connection, resource) {
 		peer_device = conn_peer_device(connection, device->vnr);
-		if (peer_device->repl_state[NOW] >= L_ESTABLISHED) {
+		if (peer_device && peer_device->repl_state[NOW] >= L_ESTABLISHED) {
 			abort_state_change(resource, &irq_flags);
 			return SS_UNKNOWN_ERROR;
 		}
@@ -6357,9 +6416,20 @@ int drbd_adm_invalidate(struct drbd_adm_ctx *adm_ctx)
 		}
 
 		if (inv.sync_from_peer_node_id != -1) {
-			struct drbd_connection *connection =
-				drbd_connection_by_node_id(resource, inv.sync_from_peer_node_id);
-			sync_from_peer_device = conn_peer_device(connection, device->vnr);
+			struct drbd_connection *connection;
+
+			rcu_read_lock();
+			connection = drbd_connection_by_node_id(resource,
+								inv.sync_from_peer_node_id);
+			if (connection)
+				sync_from_peer_device = conn_peer_device(connection, device->vnr);
+			rcu_read_unlock();
+			if (!sync_from_peer_device) {
+				retcode = ERR_INVALID_PEER_NODE_ID;
+				drbd_adm_msg(adm_ctx, "no peer for sync-from-peer-node-id %d",
+					     inv.sync_from_peer_node_id);
+				goto out_no_resume;
+			}
 		}
 
 		if (!inv.reset_bitmap && sync_from_peer_device &&
@@ -6391,6 +6461,8 @@ int drbd_adm_invalidate(struct drbd_adm_ctx *adm_ctx)
 		do {
 			struct drbd_connection *connection;
 
+			/* Without any peer device, invalidate locally. */
+			retcode = SS_NEED_CONNECTION;
 			for_each_connection(connection, resource) {
 				struct drbd_peer_device *peer_device;
 
@@ -7937,7 +8009,7 @@ int param_set_drbd_strict_names(const char *val, const struct kernel_param *kp)
 		rcu_read_lock();
 		for_each_resource_rcu(resource, &drbd_resources) {
 			for_each_connection_rcu(connection, resource) {
-				char *name = connection->transport.net_conf->name;
+				char *name = rcu_dereference(connection->transport.net_conf)->name;
 
 				if (drbd_check_name_str(name, true) == NO_ERROR)
 					continue;
@@ -8812,7 +8884,8 @@ int drbd_adm_forget_peer(struct drbd_adm_ctx *adm_ctx)
 		goto out;
 	}
 
-	if (peer_node_id < 0 || peer_node_id >= DRBD_NODE_ID_MAX) {
+	if (peer_node_id < 0 || peer_node_id >= DRBD_NODE_ID_MAX ||
+	    peer_node_id == resource->res_opts.node_id) {
 		retcode = ERR_INVALID_PEER_NODE_ID;
 		goto out;
 	}
@@ -8852,6 +8925,7 @@ static enum drbd_ret_code validate_new_resource_name(const struct drbd_resource 
 int drbd_adm_rename_resource(struct drbd_adm_ctx *adm_ctx)
 {
 	struct drbd_resource *resource;
+	struct drbd_connection *connection;
 	struct drbd_device *device;
 	struct drbd_rename_resource_info rename_resource_info;
 	struct drbd_rename_resource_parms parms = { };
@@ -8861,9 +8935,23 @@ int drbd_adm_rename_resource(struct drbd_adm_ctx *adm_ctx)
 	int err;
 	int vnr;
 
+	resource = adm_ctx->resource;
+
+	/*
+	 * adm_mutex keeps new-connection and del-connection out, so that
+	 * every connection that may still log gets the new log_prefix.
+	 * It nests outside of resources_mutex.
+	 */
+	if (mutex_lock_interruptible(&resource->adm_mutex)) {
+		retcode = ERR_INTR;
+		goto out_no_adm_mutex;
+	}
 	mutex_lock(&resources_mutex);
 
-	resource = adm_ctx->resource;
+	if (test_bit(R_UNREGISTERED, &resource->flags)) {
+		retcode = ERR_RES_NOT_KNOWN;
+		goto out;
+	}
 
 	err = drbd_adm_overlay_rename_resource_parms(adm_ctx, &parms);
 	if (err) {
@@ -8901,6 +8989,9 @@ int drbd_adm_rename_resource(struct drbd_adm_ctx *adm_ctx)
 	}
 	old_res_name = resource->name;
 	resource->name = new_res_name;
+	/* tr_printk() prints transport->log_prefix, a copy of the name pointer */
+	for_each_connection(connection, resource)
+		connection->transport.log_prefix = new_res_name;
 	kvfree_rcu_mightsleep(old_res_name);
 
 	drbd_debugfs_resource_rename(resource, new_res_name);
@@ -8911,6 +9002,8 @@ int drbd_adm_rename_resource(struct drbd_adm_ctx *adm_ctx)
 
 out:
 	mutex_unlock(&resources_mutex);
+	mutex_unlock(&resource->adm_mutex);
+out_no_adm_mutex:
 	adm_ctx->result = retcode;
 	return 0;
 }

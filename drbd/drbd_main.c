@@ -152,7 +152,7 @@ MODULE_PARM_DESC(protocol_version_min, protocol_version_min_desc);
 
 #define param_check_drbd_strict_names		param_check_bool
 #define param_get_drbd_strict_names		param_get_bool
-const struct kernel_param_ops param_ops_drbd_strict_names = {
+static const struct kernel_param_ops param_ops_drbd_strict_names = {
 	.set = param_set_drbd_strict_names,
 	.get = param_get_drbd_strict_names,
 };
@@ -207,7 +207,7 @@ struct drbd_connection *__drbd_next_connection_ref(u64 *visited,
 		struct list_head *pos;
 		bool previous_visible; /* on the resources connections list */
 
-		pos = list_next_rcu(&connection->connections);
+		pos = rcu_dereference(list_next_rcu(&connection->connections));
 		/* follow the pointer first, then check if the previous element was
 		   still an element on the list of visible connections. */
 		smp_rmb();
@@ -258,7 +258,7 @@ struct drbd_peer_device *__drbd_next_peer_device_ref(u64 *visited,
 		struct list_head *pos;
 		bool previous_visible;
 
-		pos = list_next_rcu(&peer_device->peer_devices);
+		pos = rcu_dereference(list_next_rcu(&peer_device->peer_devices));
 		smp_rmb();
 		previous_visible = !test_bit(C_UNREGISTERED, &peer_device->connection->flags);
 
@@ -1880,10 +1880,11 @@ int conn_send_twopc_request(struct drbd_connection *connection, struct twopc_req
 	p = conn_prepare_command(connection, sizeof(*p), DATA_STREAM);
 	if (!p)
 		return -EIO;
+	/* Not every variant fills the trailing union (P_TWOPC_PREP_RSZ). */
+	memset(p, 0, sizeof(*p));
 	p->tid = cpu_to_be32(request->tid);
 	if (connection->agreed_features & DRBD_FF_2PC_V2) {
 		p->flags = cpu_to_be32(TWOPC_HAS_FLAGS | request->flags);
-		p->_pad = 0;
 		p->s8_initiator_node_id = request->initiator_node_id;
 		p->s8_target_node_id = request->target_node_id;
 	} else {
@@ -1894,7 +1895,6 @@ int conn_send_twopc_request(struct drbd_connection *connection, struct twopc_req
 	switch (twopc->type) {
 	case TWOPC_STATE_CHANGE:
 		if (request->cmd == P_TWOPC_PREPARE) {
-			p->_compat_pad = 0;
 			p->mask = cpu_to_be32(twopc->state_change.mask.i);
 			p->val = cpu_to_be32(twopc->state_change.val.i);
 		} else { /* P_TWOPC_COMMIT */
@@ -2716,6 +2716,7 @@ int drbd_send_out_of_sync(struct drbd_peer_device *peer_device, sector_t sector,
 		return -EIO;
 	p->sector = cpu_to_be64(sector);
 	p->blksize = cpu_to_be32(size);
+	p->pad = 0;
 	return drbd_send_command(peer_device, P_OUT_OF_SYNC, DATA_STREAM);
 }
 
@@ -3535,8 +3536,9 @@ static void free_peer_device(struct drbd_peer_device *peer_device)
 	if (test_and_clear_bit(HOLDING_UUID_READ_LOCK, peer_device->flags))
 		up_read_non_owner(&peer_device->device->uuid_sem);
 
-	kfree(peer_device->rs_plan_s);
-	kfree(peer_device->conf);
+	/* No reader can see the peer device any more. */
+	kfree(rcu_dereference_protected(peer_device->rs_plan_s, 1));
+	kfree(rcu_dereference_protected(peer_device->conf, 1));
 	kfree(peer_device);
 }
 
@@ -4162,6 +4164,7 @@ struct drbd_connection *drbd_create_connection(struct drbd_resource *resource,
 	INIT_LIST_HEAD(&connection->dagtag_wait_reqs);
 	INIT_LIST_HEAD(&connection->remove_net_list);
 	init_waitqueue_head(&connection->ee_wait);
+	init_waitqueue_head(&connection->pp_wait);
 
 	kref_init(&connection->kref);
 	kref_debug_init(&connection->kref_debug, &connection->kref, &kref_class_connection);
@@ -4344,7 +4347,7 @@ void drbd_destroy_connection(struct kref *kref)
 	}
 	idr_destroy(&connection->peer_devices);
 
-	kfree(connection->transport.net_conf);
+	kfree(rcu_dereference_protected(connection->transport.net_conf, 1));
 	kref_debug_destroy(&connection->kref_debug);
 	kfree(connection);
 	kref_debug_put(&resource->kref_debug, 3);
@@ -5115,46 +5118,33 @@ void drbd_md_mark_dirty(struct drbd_device *device)
 		mod_timer(&device->md_sync_timer, jiffies + 5*HZ);
 }
 
-void _drbd_uuid_push_history(struct drbd_device *device, u64 val)
+/* Returns whether it added an entry */
+bool _drbd_uuid_push_history(struct drbd_device *device, u64 val)
 {
 	struct drbd_md *md = &device->ldev->md;
-	int node_id, i;
+	int i;
 
 	if (val == UUID_JUST_CREATED || val == 0)
-		return;
+		return false;
 
 	val &= ~UUID_PRIMARY;
 
 	if (val == (md->current_uuid & ~UUID_PRIMARY))
-		return;
-
-	/* day0 UUID: keep in history even if also held in a bitmap slot */
-	if (md->history_uuids[0] == 0) {
-		md->history_uuids[0] = val;
-		return;
-	}
-
-	for (node_id = 0; node_id < DRBD_NODE_ID_MAX; node_id++) {
-		if (node_id == md->node_id)
-			continue;
-		if (val == (md->peers[node_id].bitmap_uuid & ~UUID_PRIMARY))
-			return;
-	}
+		return false;
 
 	for (i = 0; i < ARRAY_SIZE(md->history_uuids); i++) {
 		if (md->history_uuids[i] == val)
-			return;
+			return false;
 	}
 
 	for (i = ARRAY_SIZE(md->history_uuids) - 1; i > 0; i--)
 		md->history_uuids[i] = md->history_uuids[i - 1];
 	md->history_uuids[i] = val;
+	return true;
 }
 
-u64 _drbd_uuid_pull_history(struct drbd_peer_device *peer_device)
+static u64 drbd_uuid_drop_newest_history(struct drbd_md *md)
 {
-	struct drbd_device *device = peer_device->device;
-	struct drbd_md *md = &device->ldev->md;
 	u64 first_history_uuid;
 	int i;
 
@@ -5164,6 +5154,11 @@ u64 _drbd_uuid_pull_history(struct drbd_peer_device *peer_device)
 	md->history_uuids[i] = 0;
 
 	return first_history_uuid;
+}
+
+u64 _drbd_uuid_pull_history(struct drbd_peer_device *peer_device)
+{
+	return drbd_uuid_drop_newest_history(&peer_device->device->ldev->md);
 }
 
 static int retired_uuid_pos(struct drbd_md *md, u64 uuid)
@@ -5489,7 +5484,7 @@ u64 drbd_weak_nodes_device(struct drbd_device *device)
 static enum drbd_mint_outcome __new_current_uuid_prepare(struct drbd_device *device, bool forced)
 {
 	u64 got_new_bitmap_uuid, val, old_current_uuid;
-	bool day0;
+	bool day0, pushed;
 	int err;
 
 	spin_lock_irq(&device->ldev->md.uuid_lock);
@@ -5510,15 +5505,17 @@ static enum drbd_mint_outcome __new_current_uuid_prepare(struct drbd_device *dev
 	old_current_uuid = device->ldev->md.current_uuid;
 	val = get_random_u64();
 	__drbd_uuid_set_current(device, val);
-	/* first bump: retire day0 into history (after __drbd_uuid_set_current) */
-	if (day0)
-		_drbd_uuid_push_history(device, old_current_uuid);
+	pushed = _drbd_uuid_push_history(device, old_current_uuid);
 	spin_unlock_irq(&device->ldev->md.uuid_lock);
 
 	/* get it to stable storage _now_ */
 	err = drbd_md_sync(device);
 	if (err) {
-		_drbd_uuid_set_current(device, old_current_uuid);
+		spin_lock_irq(&device->ldev->md.uuid_lock);
+		if (pushed)
+			drbd_uuid_drop_newest_history(&device->ldev->md);
+		__drbd_uuid_set_current(device, old_current_uuid);
+		spin_unlock_irq(&device->ldev->md.uuid_lock);
 		return MINT_FAILED;
 	}
 
@@ -6127,11 +6124,8 @@ static u64 __set_bitmap_slots(struct drbd_device *device, u64 bitmap_uuid, u64 d
 		if (!test_bit(__MDF_HAVE_BITMAP, &peer_md[node_id].flags))
 			continue;
 		if (peer_md[node_id].bitmap_uuid != bitmap_uuid) {
-			u64 previous_bitmap_uuid = peer_md[node_id].bitmap_uuid;
-			/* drbd_info(device, "XXX bitmap[node_id=%d] = %llX\n", node_id, bitmap_uuid); */
 			drbd_set_peer_bitmap_uuid(&peer_md[node_id], bitmap_uuid,
 					     device->resource->dagtag_sector);
-			_drbd_uuid_push_history(device, previous_bitmap_uuid);
 			drbd_md_mark_dirty(device);
 			modified |= NODE_MASK(node_id);
 		}
@@ -6265,8 +6259,8 @@ u64 drbd_uuid_resync_finished(struct drbd_peer_device *peer_device)
 	u64 newer;
 
 	spin_lock_irqsave(&device->ldev->md.uuid_lock, flags);
-	// Inherit history from the sync source
-	for (i = 0; i < ARRAY_SIZE(peer_device->history_uuids); i++)
+	/* Inherit the history of the sync source; push oldest first to keep its order */
+	for (i = ARRAY_SIZE(peer_device->history_uuids) - 1; i >= 0; i--)
 		_drbd_uuid_push_history(device, peer_device->history_uuids[i] & ~UUID_PRIMARY);
 
 	// Inherit history in bitmap UUIDs from the sync source
@@ -6614,7 +6608,6 @@ static bool advance_bitmap_uuid(struct drbd_peer_device *peer_device)
 
 	/* Not drbd_set_peer_bitmap_uuid(): the dagtag still says where the bits start */
 	peer_md->bitmap_uuid = md->retired_uuids[peer_pos];
-	_drbd_uuid_push_history(device, previous);
 	drbd_md_mark_dirty(device);
 	drbd_info(peer_device, "Advanced bitmap UUID from %016llX to %016llX\n",
 		  (unsigned long long)previous,
@@ -6660,12 +6653,10 @@ int drbd_uuid_detect_finished_resyncs(struct drbd_peer_device *peer_device)
 		    bm_to_peer != peer_current_uuid) {
 			if (peer_device->comm_bm_set == 0 && peer_device->dirty_bits == 0) {
 				int peer_node_id = peer_device->node_id;
-				u64 previous = peer_md[peer_node_id].bitmap_uuid;
 
 				drbd_info(peer_device,
 					"Missed end of resync as sync-source, no bits to sync\n");
 				drbd_set_peer_bitmap_uuid(&peer_md[peer_node_id], 0, 0);
-				_drbd_uuid_push_history(device, previous);
 				peer_device->comm_bitmap_uuid = 0;
 				drbd_md_mark_dirty(device);
 				if (peer_device->connection->agreed_pro_version < 124)
@@ -6698,7 +6689,6 @@ int drbd_uuid_detect_finished_resyncs(struct drbd_peer_device *peer_device)
 
 			if (current_equal) {
 				bool drained = false;
-				u64 previous_bitmap_uuid;
 
 				if (node_id != peer_device->node_id &&
 				    test_bit(__MDF_HAVE_BITMAP, &peer_md[node_id].flags) &&
@@ -6708,9 +6698,7 @@ int drbd_uuid_detect_finished_resyncs(struct drbd_peer_device *peer_device)
 						break;
 					drained = true;
 				}
-				previous_bitmap_uuid = peer_md[node_id].bitmap_uuid;
 				drbd_set_peer_bitmap_uuid(&peer_md[node_id], 0, 0);
-				_drbd_uuid_push_history(device, previous_bitmap_uuid);
 				if (node_id == peer_device->node_id)
 					drbd_print_uuids(peer_device, "updated UUIDs");
 				else if (test_bit(__MDF_HAVE_BITMAP, &peer_md[node_id].flags))
