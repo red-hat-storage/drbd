@@ -321,6 +321,17 @@ static struct drbd_epoch *previous_epoch(struct drbd_connection *connection, str
 	return prev;
 }
 
+static unsigned int max_buffers(struct drbd_connection *connection)
+{
+	unsigned int mxb;
+
+	rcu_read_lock();
+	mxb = rcu_dereference(connection->transport.net_conf)->max_buffers;
+	rcu_read_unlock();
+
+	return mxb;
+}
+
 static void rs_sectors_came_in(struct drbd_peer_device *peer_device, int size)
 {
 	int rs_sect_in = atomic_add_return(size >> 9, &peer_device->rs_sect_in);
@@ -369,14 +380,13 @@ static struct page *
 __drbd_alloc_pages(struct drbd_connection *connection, gfp_t gfp_mask, int order, bool throttle)
 {
 	struct page *page;
-	unsigned int mxb;
 
-	rcu_read_lock();
-	mxb = rcu_dereference(connection->transport.net_conf)->max_buffers;
-	rcu_read_unlock();
+	if (throttle) {
+		unsigned int mxb = max_buffers(connection);
 
-	if (throttle && atomic_read(&connection->pp_in_use) >= mxb)
-		schedule_timeout_interruptible(HZ / 10);
+		wait_event_interruptible_timeout(connection->pp_wait,
+				atomic_read(&connection->pp_in_use) < mxb, HZ / 10);
+	}
 
 	if (order == 0)
 		page = mempool_alloc(&drbd_buffer_page_pool, gfp_mask);
@@ -455,16 +465,12 @@ struct page *drbd_alloc_pages_split(struct drbd_transport *transport, gfp_t gfp_
 {
 	struct drbd_connection *connection =
 		container_of(transport, struct drbd_connection, transport);
+	unsigned int mxb = max_buffers(connection);
 	struct page *page = NULL;
-	unsigned int mxb;
 	int o = *order;
 
-	rcu_read_lock();
-	mxb = rcu_dereference(connection->transport.net_conf)->max_buffers;
-	rcu_read_unlock();
-
-	if (atomic_read(&connection->pp_in_use) >= mxb)
-		schedule_timeout_interruptible(HZ / 10);
+	wait_event_interruptible_timeout(connection->pp_wait,
+			atomic_read(&connection->pp_in_use) < mxb, HZ / 10);
 
 	for (; o > 0; o--) {
 		page = alloc_pages(gfp_mask | __GFP_NORETRY | __GFP_NOWARN, o);
@@ -508,6 +514,8 @@ void drbd_free_page(struct drbd_transport *transport, struct page *page)
 	i = atomic_sub_return(1 << order, &connection->pp_in_use);
 	if (i < 0)
 		drbd_warn(connection, "ASSERTION FAILED: pp_in_use: %d < 0\n", i);
+	if (wq_has_sleeper(&connection->pp_wait) && i < max_buffers(connection))
+		wake_up(&connection->pp_wait);
 }
 EXPORT_SYMBOL(drbd_free_page);
 
@@ -1325,6 +1333,7 @@ start:
 	clear_bit(DISCONNECT_EXPECTED, &connection->flags);
 	clear_bit(WAIT_FOR_PEER_CLOSE, &connection->flags);
 	clear_bit(ABORT_DRAIN, &connection->flags);
+	clear_bit(HANDSHAKE_DONE, &connection->flags);
 	/* A send that failed on the previous socket must not fail this attempt:
 	 * C_CONNECTING lets other threads flush before the transport is up.
 	 */
@@ -1427,6 +1436,7 @@ start:
 			goto retry;
 		}
 	}
+	set_bit(HANDSHAKE_DONE, &connection->flags);
 
 	discard_my_data = test_bit(CONN_DISCARD_MY_DATA, &connection->flags);
 
@@ -1525,8 +1535,8 @@ abort:
 
 static unsigned int decode_header_size(const void *header)
 {
-	const u32 first_dword = *(u32 *)header;
-	const u16 first_word = *(u16 *)header;
+	const __be32 first_dword = *(__be32 *)header;
+	const __be16 first_word = *(__be16 *)header;
 
 	return first_dword == cpu_to_be32(DRBD_MAGIC_100) ? sizeof(struct p_header100) :
 		first_word == cpu_to_be16(DRBD_MAGIC_BIG) ? sizeof(struct p_header95) :
@@ -1535,8 +1545,8 @@ static unsigned int decode_header_size(const void *header)
 
 static int __decode_header(const void *header, struct packet_info *pi)
 {
-	const u32 first_dword = *(u32 *)header;
-	const u16 first_word = *(u16 *)header;
+	const __be32 first_dword = *(__be32 *)header;
+	const __be16 first_word = *(__be16 *)header;
 	unsigned int header_size;
 	int header_version;
 
@@ -2125,6 +2135,25 @@ void drbd_bump_write_ordering(struct drbd_resource *resource, struct drbd_backin
 }
 
 /*
+ * Without native write-zeroes, a zero-out writes zero pages and allocates thin LVs.
+ * Discard instead only with the thin opt-in: discard-zeroes-if-aligned is on by default.
+ */
+static bool zero_out_by_discard(struct drbd_device *device)
+{
+	u32 rs_discard_granularity;
+
+	if (bdev_write_zeroes_sectors(device->ldev->backing_bdev) ||
+	    !can_do_reliable_discards(device))
+		return false;
+
+	rcu_read_lock();
+	rs_discard_granularity =
+		rcu_dereference(device->ldev->disk_conf)->rs_discard_granularity;
+	rcu_read_unlock();
+	return rs_discard_granularity != 0;
+}
+
+/*
  * We *may* ignore the discard-zeroes-data setting, if so configured.
  *
  * Assumption is that this "discard_zeroes_data=0" is only because the backend
@@ -2143,7 +2172,7 @@ void drbd_bump_write_ordering(struct drbd_resource *resource, struct drbd_backin
  * At least for LVM/DM thin, with skip_block_zeroing=false,
  * the result is effectively "discard_zeroes_data=1".
  */
-/* flags: EE_TRIM|EE_ZEROOUT */
+/* flags: EE_TRIM discards, EE_ZEROOUT zeroes, both: zeroes, may unmap */
 int drbd_issue_discard_or_zero_out(struct drbd_device *device, sector_t start, unsigned int nr_sectors, int flags)
 {
 	struct block_device *bdev = device->ldev->backing_bdev;
@@ -2153,7 +2182,9 @@ int drbd_issue_discard_or_zero_out(struct drbd_device *device, sector_t start, u
 	int alignment;
 	int err = 0;
 
-	if ((flags & EE_ZEROOUT) || !(flags & EE_TRIM))
+	if (!(flags & EE_TRIM))
+		goto zero_out;
+	if ((flags & EE_ZEROOUT) && !zero_out_by_discard(device))
 		goto zero_out;
 
 	/* Zero-sector (unknown) and one-sector granularities are the same.  */
@@ -3816,7 +3847,7 @@ static int receive_DataReply(struct drbd_connection *connection, struct packet_i
  * @block_id:	Id, big endian byte order
  */
 static int _drbd_send_ack(struct drbd_peer_device *peer_device, enum drbd_packet cmd,
-			  u64 sector, u32 blksize, u64 block_id)
+			  __be64 sector, __be32 blksize, u64 block_id)
 {
 	struct p_block_ack *p;
 
@@ -3892,7 +3923,7 @@ int drbd_send_ov_result(struct drbd_peer_device *peer_device, sector_t sector, i
 		return _drbd_send_ack(peer_device, P_OV_RESULT,
 				cpu_to_be64(sector),
 				cpu_to_be32(blksize),
-				cpu_to_be64(drbd_ov_result_to_block_id(result)));
+				(__force u64)cpu_to_be64(drbd_ov_result_to_block_id(result)));
 
 	if (peer_device->repl_state[NOW] < L_ESTABLISHED)
 		return -EIO;
@@ -7939,6 +7970,11 @@ static int receive_protocol(struct drbd_connection *connection, struct packet_in
 		integrity_alg[SHARED_SECRET_MAX - 1] = 0;
 	}
 
+	if (p_proto < DRBD_PROT_A || p_proto > DRBD_PROT_C) {
+		drbd_err(connection, "invalid protocol %d\n", p_proto);
+		goto disconnect;
+	}
+
 	if (pi->cmd != P_PROTOCOL_UPDATE) {
 		if (cf & CF_DRY_RUN)
 			set_bit(CONN_DRY_RUN, &connection->flags);
@@ -8024,7 +8060,9 @@ static int receive_protocol(struct drbd_connection *connection, struct packet_in
 	}
 
 	mutex_lock(&connection->mutex[DATA_STREAM]);
-	old_net_conf = connection->transport.net_conf;
+	old_net_conf =
+		rcu_dereference_protected(connection->transport.net_conf,
+					  lockdep_is_held(&connection->resource->conf_update));
 	*new_net_conf = *old_net_conf;
 
 	new_net_conf->wire_protocol = p_proto;
@@ -8143,7 +8181,8 @@ static int receive_SyncParam(struct drbd_connection *connection, struct packet_i
 		drbd_err(connection, "Interrupted while waiting for conf_update\n");
 		return err;
 	}
-	old_net_conf = connection->transport.net_conf;
+	old_net_conf = rcu_dereference_protected(connection->transport.net_conf,
+						 lockdep_is_held(&resource->conf_update));
 
 	if (apv >= 88) {
 		if (apv == 88) {
@@ -8531,6 +8570,7 @@ static int receive_sizes(struct drbd_connection *connection, struct packet_info 
 		}
 
 		if (my_usize != p_usize) {
+			struct drbd_resource *resource = connection->resource;
 			struct drbd_disk_conf *old_disk_conf, *new_disk_conf;
 
 			new_disk_conf = kzalloc_obj(struct drbd_disk_conf);
@@ -8539,7 +8579,9 @@ static int receive_sizes(struct drbd_connection *connection, struct packet_info 
 				goto out;
 			}
 
-			old_disk_conf = device->ldev->disk_conf;
+			old_disk_conf =
+				rcu_dereference_protected(device->ldev->disk_conf,
+							  lockdep_is_held(&resource->conf_update));
 			*new_disk_conf = *old_disk_conf;
 			new_disk_conf->disk_size = p_usize;
 
@@ -9138,6 +9180,13 @@ static int receive_uuids110(struct drbd_connection *connection, struct packet_in
 
 		if (bitmap_uuids_mask & NODE_MASK(i)) {
 			bitmap_uuid = be64_to_cpu(p->other_uuids[pos++]);
+
+			/* No node tracks itself. A peer that does not clear its
+			 * own slot at attach can still report a bitmap UUID
+			 * there; a sync source would wait for it to read 0.
+			 */
+			if (i == peer_device->node_id)
+				bitmap_uuid = 0;
 
 			if (peer_md && !test_bit(__MDF_HAVE_BITMAP, &peer_md[i].flags) &&
 			    i != not_allocated)
@@ -9972,6 +10021,13 @@ static int receive_twopc(struct drbd_connection *connection, struct packet_info 
 		reply.initiator_node_id = be32_to_cpu(p->u32_initiator_node_id);
 		reply.target_node_id = be32_to_cpu(p->u32_target_node_id);
 	}
+	if (reply.initiator_node_id < 0 || reply.initiator_node_id >= DRBD_NODE_ID_MAX ||
+	    reply.target_node_id < -1 || reply.target_node_id >= DRBD_NODE_ID_MAX) {
+		drbd_err(connection, "%s with invalid node ids: initiator %d, target %d\n",
+			 drbd_packet_name(pi->cmd),
+			 reply.initiator_node_id, reply.target_node_id);
+		return -EPROTO;
+	}
 	reply.reachable_nodes = directly_connected_nodes(resource, NOW) |
 				NODE_MASK(resource->res_opts.node_id);
 
@@ -10006,6 +10062,21 @@ static void nested_twopc_abort(struct drbd_resource *resource, struct twopc_requ
 static bool is_prepare(enum drbd_packet cmd)
 {
 	return cmd == P_TWOPC_PREP_RSZ || cmd == P_TWOPC_PREPARE;
+}
+
+/* The peers have committed a size this node can not hold.  A commit can not
+ * be refused, so leave them: the size handshake of the next connect notices
+ * the disagreement.
+ */
+static void drop_connections_after_refused_size(struct drbd_resource *resource)
+{
+	struct drbd_connection *connection;
+	u64 im;
+
+	for_each_connection_ref(connection, im, resource) {
+		if (connection->cstate[NOW] == C_CONNECTED)
+			change_cstate(connection, C_PROTOCOL_ERROR, CS_HARD);
+	}
 }
 
 
@@ -10161,6 +10232,7 @@ static void process_twopc(struct drbd_connection *connection,
 	enum chg_state_flags flags = CS_VERBOSE | CS_LOCAL_ONLY;
 	enum drbd_state_rv rv = SS_SUCCESS;
 	struct twopc_request request;
+	enum determine_dev_size dd = DS_UNCHANGED;
 	bool waiting_allowed = true;
 	enum csc_rv csc_rv;
 
@@ -10543,11 +10615,14 @@ match:
 
 			device = (peer_device ?: conn_peer_device(connection, pi->vnr))->device;
 
-			drbd_commit_size_change(device, NULL, request.nodes_to_reach);
+			dd = drbd_commit_size_change(device, NULL, request.nodes_to_reach);
 			rv = SS_SUCCESS;
 		}
 
 		clear_remote_state_change(resource);
+
+		if (dd == DS_ERROR_SPACE_MD)
+			drop_connections_after_refused_size(resource);
 
 		if (peer_device && rv >= SS_SUCCESS && !(flags & CS_ABORT))
 			drbd_md_sync_if_dirty(peer_device->device);
@@ -13621,6 +13696,7 @@ int drbd_do_features(struct drbd_connection *connection)
 	/* ASSERT current == connection->receiver ... */
 	struct drbd_resource *resource = connection->resource;
 	struct p_connection_features *p;
+	u32 protocol_min, protocol_max;
 	const int expect = sizeof(struct p_connection_features);
 	struct packet_info pi;
 	int err;
@@ -13652,32 +13728,32 @@ int drbd_do_features(struct drbd_connection *connection)
 	if (err)
 		return 0;
 
-	p->protocol_min = be32_to_cpu(p->protocol_min);
-	p->protocol_max = be32_to_cpu(p->protocol_max);
-	if (p->protocol_max == 0)
-		p->protocol_max = p->protocol_min;
+	protocol_min = be32_to_cpu(p->protocol_min);
+	protocol_max = be32_to_cpu(p->protocol_max);
+	if (protocol_max == 0)
+		protocol_max = protocol_min;
 
-	if (PRO_VERSION_MAX < p->protocol_min ||
-	    drbd_protocol_version_min > p->protocol_max) {
+	if (protocol_min > PRO_VERSION_MAX ||
+	    protocol_max < drbd_protocol_version_min) {
 		drbd_err(connection, "incompatible DRBD dialects: "
 		    "I support %d-%d, peer supports %d-%d\n",
 		    drbd_protocol_version_min, PRO_VERSION_MAX,
-		    p->protocol_min, p->protocol_max);
+		    protocol_min, protocol_max);
 		return -1;
 	}
 	/* Older DRBD will always expect us to agree to their max,
 	 * if it falls within our [min, max] range.
 	 * But we have a gap in there that we do not support.
 	 */
-	if (p->protocol_max > PRO_VERSION_8_MAX &&
-	    p->protocol_max < PRO_VERSION_MIN) {
+	if (protocol_max > PRO_VERSION_8_MAX &&
+	    protocol_max < PRO_VERSION_MIN) {
 		drbd_err(connection, "incompatible DRBD 9 dialects: I support %u-%u, peer supports %u-%u\n",
 		    PRO_VERSION_MIN, PRO_VERSION_MAX,
-		    p->protocol_min, p->protocol_max);
+		    protocol_min, protocol_max);
 		return -1;
 	}
 
-	connection->agreed_pro_version = min_t(int, PRO_VERSION_MAX, p->protocol_max);
+	connection->agreed_pro_version = min_t(int, PRO_VERSION_MAX, protocol_max);
 	connection->agreed_features = PRO_FEATURES & be32_to_cpu(p->feature_flags);
 
 	if (connection->agreed_pro_version == 121 &&
@@ -13711,9 +13787,8 @@ int drbd_do_features(struct drbd_connection *connection)
 		read_unlock_irq(&resource->state_rwlock);
 
 		if (multiple) {
-			drbd_err(connection, "Peer supports protocols %d-%d, but "
-				 "multiple connections are only supported in protocol "
-				 "110 and above\n", p->protocol_min, p->protocol_max);
+			drbd_err(connection, "Peer supports protocols %d-%d, but multiple connections are only supported in protocol 110 and above\n",
+				 protocol_min, protocol_max);
 			return -1;
 		}
 	}
@@ -13759,6 +13834,14 @@ int drbd_do_auth(struct drbd_connection *connection)
 #else
 #define CHALLENGE_LEN 64 /* must be multiple of 4 */
 
+/*
+ * The challenges this node waits for an answer to, on all connections of all
+ * resources.  A peer that hands one of them back as its own challenge asks
+ * this node to compute the answer it is about to verify.
+ */
+static LIST_HEAD(pending_challenges);
+static DEFINE_SPINLOCK(pending_challenges_lock);
+
 /* Return value:
 	1 - auth succeeded,
 	0 - failed, try again (network error),
@@ -13767,12 +13850,35 @@ int drbd_do_auth(struct drbd_connection *connection)
 
 struct auth_challenge {
 	char d[CHALLENGE_LEN];
-	u32 i;
+	__be32 i;
 } __packed;
+
+struct pending_challenge {
+	struct list_head list;
+	struct auth_challenge challenge;
+};
+
+static bool is_pending_challenge(const char *d)
+{
+	struct pending_challenge *pending;
+	bool found = false;
+
+	spin_lock(&pending_challenges_lock);
+	list_for_each_entry(pending, &pending_challenges, list) {
+		if (!memcmp(pending->challenge.d, d, CHALLENGE_LEN)) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock(&pending_challenges_lock);
+
+	return found;
+}
 
 int drbd_do_auth(struct drbd_connection *connection)
 {
-	struct auth_challenge my_challenge, *peers_ch = NULL;
+	struct pending_challenge pending;
+	struct auth_challenge *my_challenge = &pending.challenge, *peers_ch = NULL;
 	void *response;
 	char *right_response = NULL;
 	unsigned int key_len;
@@ -13784,6 +13890,8 @@ int drbd_do_auth(struct drbd_connection *connection)
 	int err, rv, dig_size;
 	bool peer_is_drbd_9 = connection->agreed_pro_version >= 110;
 	void *packet_body;
+
+	INIT_LIST_HEAD(&pending.list);
 
 	rcu_read_lock();
 	nc = rcu_dereference(connection->transport.net_conf);
@@ -13807,14 +13915,17 @@ int drbd_do_auth(struct drbd_connection *connection)
 		goto fail;
 	}
 
-	get_random_bytes(my_challenge.d, sizeof(my_challenge.d));
+	get_random_bytes(my_challenge->d, sizeof(my_challenge->d));
+	spin_lock(&pending_challenges_lock);
+	list_add(&pending.list, &pending_challenges);
+	spin_unlock(&pending_challenges_lock);
 
-	packet_body = __conn_prepare_command(connection, sizeof(my_challenge.d), DATA_STREAM);
+	packet_body = __conn_prepare_command(connection, sizeof(my_challenge->d), DATA_STREAM);
 	if (!packet_body) {
 		rv = 0;
 		goto fail;
 	}
-	memcpy(packet_body, my_challenge.d, sizeof(my_challenge.d));
+	memcpy(packet_body, my_challenge->d, sizeof(my_challenge->d));
 
 	rv = !__send_command(connection, -1, P_AUTH_CHALLENGE, DATA_STREAM);
 	if (!rv)
@@ -13851,8 +13962,8 @@ int drbd_do_auth(struct drbd_connection *connection)
 		goto fail;
 	}
 
-	if (!memcmp(my_challenge.d, peers_ch->d, sizeof(my_challenge.d))) {
-		drbd_err(connection, "Peer presented the same challenge!\n");
+	if (is_pending_challenge(peers_ch->d)) {
+		drbd_err(connection, "Peer presented a challenge of this node!\n");
 		rv = -1;
 		goto fail;
 	}
@@ -13913,13 +14024,13 @@ int drbd_do_auth(struct drbd_connection *connection)
 		goto fail;
 	}
 
-	dig_size = sizeof(my_challenge.d);
+	dig_size = sizeof(my_challenge->d);
 	if (peer_is_drbd_9) {
-		my_challenge.i = cpu_to_be32(connection->peer_node_id);
-		dig_size += sizeof(my_challenge.i);
+		my_challenge->i = cpu_to_be32(connection->peer_node_id);
+		dig_size += sizeof(my_challenge->i);
 	}
 
-	rv = crypto_shash_digest(desc, my_challenge.d, dig_size, right_response);
+	rv = crypto_shash_digest(desc, my_challenge->d, dig_size, right_response);
 	if (rv) {
 		drbd_err(connection, "crypto_shash_digest() failed with %d\n", rv);
 		rv = -1;
@@ -13935,6 +14046,9 @@ int drbd_do_auth(struct drbd_connection *connection)
 		rv = -1;
 
  fail:
+	spin_lock(&pending_challenges_lock);
+	list_del(&pending.list);
+	spin_unlock(&pending_challenges_lock);
 	kfree(peers_ch);
 	kfree(right_response);
 	if (desc) {
@@ -14373,7 +14487,7 @@ static int got_BlockAck(struct drbd_connection *connection, struct packet_info *
 		what = RECV_ACKED_BY_PEER;
 		break;
 	default:
-		BUG();
+		return -EPROTO;
 	}
 
 	return validate_req_change_req_state(peer_device, p->block_id, sector,
@@ -14392,7 +14506,8 @@ static int got_RSWriteAck(struct drbd_connection *connection, struct packet_info
 	struct drbd_peer_request *peer_req;
 
 	/* P_RS_WRITE_ACK used to be used instead of P_WRITE_ACK_IN_SYNC. */
-	if (connection->agreed_pro_version < 122 && p->block_id != ID_SYNCER)
+	if (pi->cmd == P_RS_WRITE_ACK &&
+	    connection->agreed_pro_version < 122 && p->block_id != ID_SYNCER)
 		return got_BlockAck(connection, pi);
 
 	peer_device = conn_peer_device(connection, pi->vnr);
@@ -14881,7 +14996,7 @@ static int got_OVResult(struct drbd_connection *connection, struct packet_info *
 		size = be32_to_cpu(p->blksize);
 		block_id = ID_SYNCER;
 		seq_num = be32_to_cpu(p->seq_num);
-		result = drbd_block_id_to_ov_result(be64_to_cpu(p->block_id));
+		result = drbd_block_id_to_ov_result(be64_to_cpu((__force __be64)p->block_id));
 	} else { /* P_OV_RESULT_ID */
 		struct p_ov_result *p = pi->data;
 
@@ -15408,10 +15523,18 @@ static int decode_meta_cmd(struct drbd_connection *connection, const u8 *pos, st
 		return -EINVAL;
 	}
 
-	if (pi->cmd >= ARRAY_SIZE(ack_receiver_tbl)) {
+	if (pi->cmd >= ARRAY_SIZE(ack_receiver_tbl) || !ack_receiver_tbl[pi->cmd].fn) {
 		drbd_err(connection, "Unexpected meta packet %s (0x%04x)\n",
 			 drbd_packet_name(pi->cmd), pi->cmd);
 		return -ENOENT;
+	}
+
+	/* Until then the peer is whoever reached our address. */
+	if (!test_bit(HANDSHAKE_DONE, &connection->flags) &&
+	    pi->cmd != P_PING && pi->cmd != P_PING_ACK) {
+		drbd_err(connection, "Meta packet %s (0x%04x) before the handshake completed\n",
+			 drbd_packet_name(pi->cmd), pi->cmd);
+		return -EPROTO;
 	}
 
 	cmd = &ack_receiver_tbl[pi->cmd];

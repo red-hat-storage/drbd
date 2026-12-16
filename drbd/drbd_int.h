@@ -1139,6 +1139,7 @@ enum connection_flag {
 			     */
 	PING_TIMEOUT_ACTIVE,
 	CONN_PRE_110,		/* agreed on a protocol below 110: the only connection */
+	HANDSHAKE_DONE,		/* Features agreed, and the peer authenticated if configured. */
 };
 
 /* flag bits per resource */
@@ -1549,6 +1550,7 @@ struct drbd_connection {
 	wait_queue_head_t ee_wait;
 
 	atomic_t pp_in_use;		/* allocated from page pool */
+	wait_queue_head_t pp_wait;	/* pp_in_use dropped below max-buffers */
 	atomic_t pp_in_use_by_net;	/* sendpage()d, still referenced by transport */
 	/* sender side */
 	struct drbd_work_queue sender_work;
@@ -2380,7 +2382,7 @@ void _drbd_uuid_set_bitmap(struct drbd_peer_device *peer_device, u64 val);
 void _drbd_uuid_set_current(struct drbd_device *device, u64 val);
 enum drbd_mint_outcome drbd_uuid_new_current(struct drbd_device *device, bool forced);
 void drbd_uuid_new_current_by_user(struct drbd_device *device);
-void _drbd_uuid_push_history(struct drbd_device *device, u64 val);
+bool _drbd_uuid_push_history(struct drbd_device *device, u64 val);
 u64 _drbd_uuid_pull_history(struct drbd_peer_device *peer_device);
 void drbd_set_peer_bitmap_uuid(struct drbd_peer_md *peer_md, u64 bitmap_uuid, u64 dagtag);
 int drbd_day0_node_id(struct drbd_md *md, int exclude);
@@ -3271,7 +3273,7 @@ static inline sector_t drbd_md_ss(struct drbd_backing_dev *bdev)
 		return (drbd_get_capacity(bdev->backing_bdev) & ~7ULL) - 8;
 
 	/* external, some index; this is the old fixed size layout */
-	return (128 << 20 >> 9) * bdev->md.meta_dev_idx;
+	return (sector_t)(128 << 20 >> 9) * bdev->md.meta_dev_idx;
 }
 
 void drbd_queue_work(struct drbd_work_queue *, struct drbd_work *);
