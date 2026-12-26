@@ -88,6 +88,7 @@ enum sync_rule {
 	RULE_BITMAP_PEER_OTHER,
 	RULE_BITMAP_SELF,
 	RULE_BITMAP_SELF_OTHER,
+	RULE_SOURCE_SLOT_SUPERSET,
 	RULE_BITMAP_BOTH,
 	RULE_HISTORY_PEER,
 	RULE_HISTORY_SELF,
@@ -115,6 +116,7 @@ static const char * const sync_rule_names[] = {
 	[RULE_BITMAP_PEER_OTHER] = "bitmap-peer-other",
 	[RULE_BITMAP_SELF] = "bitmap-self",
 	[RULE_BITMAP_SELF_OTHER] = "bitmap-self-other",
+	[RULE_SOURCE_SLOT_SUPERSET] = "source-slot-superset",
 	[RULE_BITMAP_BOTH] = "bitmap-both",
 	[RULE_HISTORY_PEER] = "history-peer",
 	[RULE_HISTORY_SELF] = "history-self",
@@ -272,7 +274,8 @@ static int e_end_block(struct drbd_work *, int);
 static void cleanup_unacked_peer_requests(struct drbd_connection *connection, bool completed_only);
 static void cleanup_peer_ack_list(struct drbd_connection *connection);
 static u64 node_ids_to_bitmap(struct drbd_device *device, u64 node_ids);
-static void process_twopc(struct drbd_connection *, struct twopc_reply *, struct packet_info *, unsigned long);
+static void process_twopc(struct drbd_connection *, struct twopc_reply *, struct packet_info *,
+			  const struct p_twopc_request *, unsigned int, unsigned long);
 static int drbd_resync(struct drbd_peer_device *, enum resync_reason);
 static void drbd_unplug_all_devices(struct drbd_connection *connection);
 static int decode_header(struct drbd_connection *, const void *, struct packet_info *);
@@ -384,8 +387,11 @@ __drbd_alloc_pages(struct drbd_connection *connection, gfp_t gfp_mask, int order
 	if (throttle) {
 		unsigned int mxb = max_buffers(connection);
 
-		wait_event_interruptible_timeout(connection->pp_wait,
-				atomic_read(&connection->pp_in_use) < mxb, HZ / 10);
+		if (gfpflags_allow_blocking(gfp_mask))
+			wait_event_interruptible_timeout(connection->pp_wait,
+					atomic_read(&connection->pp_in_use) < mxb, HZ / 10);
+		else if (atomic_read(&connection->pp_in_use) >= mxb)
+			return NULL;
 	}
 
 	if (order == 0)
@@ -432,6 +438,8 @@ static struct page *alloc_pages_throttled(struct drbd_connection *connection, gf
  * congestion and, further, to a distributed deadlock during online-verify or
  * (checksum-based) resync, if the max-buffers, socket buffer sizes, and
  * resync-rate settings are mis-configured.
+ *
+ * Above max_buffers, a caller that may not block gets NULL.
  */
 struct page *drbd_alloc_pages(struct drbd_transport *transport, gfp_t gfp_mask, unsigned int size)
 {
@@ -457,7 +465,8 @@ EXPORT_SYMBOL(drbd_alloc_pages); /* for transports */
  * The caller uses *order to learn how large a region it actually got, so it can
  * fill its receive window with as few, as-large-as-possible regions.
  *
- * The same max_buffers throttle as __drbd_alloc_pages() applies.
+ * Above max_buffers this sleeps like __drbd_alloc_pages(), but regardless of
+ * @gfp_mask: without a region the peer cannot send, so do not fail here.
  *
  * Returns the head page (representing 1 << *order linear pages), or NULL.
  */
@@ -1352,6 +1361,8 @@ start:
 	 * protocol version; until we know better. */
 	connection->agreed_pro_version = drbd_protocol_version_min;
 
+	WRITE_ONCE(connection->net_irq_cpu, -1);
+	clear_bit(NET_IRQ_CPU_CHANGED, &connection->flags);
 	err = drbd_transport_connect(connection);
 	if (err == -EAGAIN) {
 		enum drbd_conn_state cstate;
@@ -1396,6 +1407,9 @@ start:
 		drbd_warn(connection, "Failed to initiate connection, err=%d\n", err);
 		goto abort;
 	}
+
+	connection->net_irq_cpu_moves = 0;
+	drbd_connection_established_set_cpu(connection);
 
 	connection->reassemble_buffer.avail = 0;
 
@@ -1453,8 +1467,16 @@ start:
 	mutex_unlock(&connection->mutex[DATA_STREAM]);
 	have_mutex = false;
 
+	/* An ordered workqueue has no NUMA affinity, its worker may run on any
+	 * CPU. The ack_sender shares the peer requests with the receiver; keep
+	 * it on the node of the threads. All work gets queued with
+	 * drbd_queue_ack_sender_work() towards the same CPU for the lifetime of
+	 * the workqueue, so with max_active == 1 it is still executed in order.
+	 */
+	connection->ack_sender_cpu = cpumask_empty(resource->cpu_mask) ?
+		WORK_CPU_UNBOUND : cpumask_first(resource->cpu_mask);
 	connection->ack_sender =
-		alloc_ordered_workqueue("drbd_as_%s", WQ_MEM_RECLAIM, resource->name);
+		alloc_workqueue("drbd_as_%s", WQ_UNBOUND | WQ_MEM_RECLAIM, 1, resource->name);
 	if (!connection->ack_sender) {
 		drbd_err(connection, "Failed to create workqueue ack_sender\n");
 		schedule_timeout_uninterruptible(HZ);
@@ -1705,7 +1727,7 @@ static void drbd_rs_queue_release(struct drbd_device *device)
 			continue;
 		read_lock_irqsave(&resource->state_rwlock, irq_flags);
 		if (connection->cstate[NOW] == C_CONNECTED)
-			queue_work(connection->ack_sender, &connection->send_acks_work);
+			drbd_queue_ack_sender_work(connection, &connection->send_acks_work);
 		read_unlock_irqrestore(&resource->state_rwlock, irq_flags);
 	}
 	rcu_read_unlock();
@@ -6117,7 +6139,8 @@ static int receive_flush_requests(struct drbd_connection *connection, struct pac
 	rcu_read_lock();
 	for_each_connection_rcu(other_connection, resource) {
 		if (other_connection->cstate[NOW] == C_CONNECTED)
-			queue_work(other_connection->ack_sender, &other_connection->peer_ack_work);
+			drbd_queue_ack_sender_work(other_connection,
+						   &other_connection->peer_ack_work);
 		else if (flush_ack_on_behalf_allowed(other_connection))
 			queue_flush_ack(connection, other_connection->peer_node_id, flush_sequence);
 	}
@@ -6492,11 +6515,9 @@ uuid_fixup_resync_end(struct drbd_peer_device *peer_device, enum sync_rule *rule
 		    (drbd_history_uuid(device, 0) & ~UUID_PRIMARY) ==
 		    (peer_device->history_uuids[0] & ~UUID_PRIMARY)) {
 			struct drbd_peer_md *peer_md = &device->ldev->md.peers[peer_device->node_id];
-			u64 previous_bitmap_uuid = peer_md->bitmap_uuid;
 
 			drbd_info(device, "was SyncSource, missed the resync finished event, corrected myself:\n");
 			drbd_set_peer_bitmap_uuid(peer_md, 0, 0);
-			_drbd_uuid_push_history(device, previous_bitmap_uuid);
 
 			drbd_uuid_dump_self(peer_device,
 					    device->disk_state[NOW] >= D_NEGOTIATING ? drbd_bm_total_weight(peer_device) : 0, 0);
@@ -6525,6 +6546,7 @@ uuid_fixup_resync_end(struct drbd_peer_device *peer_device, enum sync_rule *rule
 			for (i = ARRAY_SIZE(peer_device->history_uuids) - 1; i > 0; i--)
 				peer_device->history_uuids[i] = peer_device->history_uuids[i - 1];
 			peer_device->history_uuids[i] = peer_device->bitmap_uuids[node_id];
+			peer_device->history_ordered = 0;
 			peer_device->bitmap_uuids[node_id] = 0;
 
 			drbd_uuid_dump_peer(peer_device, peer_device->dirty_bits, peer_device->uuid_flags);
@@ -6568,6 +6590,7 @@ uuid_fixup_resync_start1(struct drbd_peer_device *peer_device, enum sync_rule *r
 			for (i = 0; i < ARRAY_SIZE(peer_device->history_uuids) - 1; i++)
 				peer_device->history_uuids[i] = peer_device->history_uuids[i + 1];
 			peer_device->history_uuids[i] = 0;
+			peer_device->history_ordered = 0;
 
 			drbd_info(device, "Lost last syncUUID packet, corrected:\n");
 			drbd_uuid_dump_peer(peer_device, peer_device->dirty_bits, peer_device->uuid_flags);
@@ -6660,6 +6683,52 @@ static int find_common_lost_primary_node_id(struct drbd_connection *self)
 	return found;
 }
 
+/* Did the owner of @history leave @bitmap_uuid before it left @current_uuid?
+ * Only the newest @ordered entries are in the order in which the owner left
+ * them; newest first.
+ */
+static bool retired_before(const u64 *history, u32 ordered, u64 bitmap_uuid, u64 current_uuid)
+{
+	int bitmap_pos = -1, current_pos = -1;
+	int i;
+
+	bitmap_uuid &= ~UUID_PRIMARY;
+	current_uuid &= ~UUID_PRIMARY;
+	if (bitmap_uuid == 0 || bitmap_uuid == current_uuid)
+		return false;
+
+	for (i = 0; i < ordered && i < HISTORY_UUIDS; i++) {
+		u64 h = history[i] & ~UUID_PRIMARY;
+
+		if (h == bitmap_uuid)
+			bitmap_pos = i;
+		if (h == current_uuid)
+			current_pos = i;
+	}
+
+	return current_pos >= 0 && bitmap_pos > current_pos;
+}
+
+/* The sync source's bitmap UUID for the target names a UUID the source left
+ * before it left the target's current UUID. The bits of that slot cover what
+ * the source changed since the older UUID, which includes what the target lacks.
+ */
+static bool source_slot_covers_target(struct drbd_peer_device *peer_device, bool source)
+{
+	struct drbd_device *device = peer_device->device;
+	const int my_node_id = device->resource->res_opts.node_id;
+
+	/* A DRBD 8.4 peer sends no count, so it cannot apply the rule as sync target */
+	if (peer_device->connection->agreed_pro_version < 110)
+		return false;
+	if (source)
+		return retired_before(device->ldev->md.history_uuids,
+				      device->ldev->md.history_ordered,
+				      drbd_bitmap_uuid(peer_device), peer_device->current_uuid);
+	return retired_before(peer_device->history_uuids, peer_device->history_ordered,
+			      peer_device->bitmap_uuids[my_node_id], drbd_current_uuid(device));
+}
+
 static enum sync_strategy drbd_uuid_compare(struct drbd_peer_device *peer_device,
 			     enum sync_rule *rule, int *peer_node_id)
 {
@@ -6667,7 +6736,7 @@ static enum sync_strategy drbd_uuid_compare(struct drbd_peer_device *peer_device
 	struct drbd_device *device = peer_device->device;
 	const int node_id = device->resource->res_opts.node_id;
 	bool my_current_in_peers_history, peers_current_in_my_history;
-	bool bitmap_matches, flags_matches, uuid_matches;
+	bool bitmap_matches, flags_matches, uuid_matches, slots_match;
 	u64 resolved_uuid, bitmap_uuid;
 	u64 local_uuid_flags = 0;
 	u64 self, peer;
@@ -6681,6 +6750,8 @@ static enum sync_strategy drbd_uuid_compare(struct drbd_peer_device *peer_device
 
 	uuid_matches = resolved_uuid == (peer_device->comm_current_uuid & ~UUID_PRIMARY);
 	bitmap_matches = bitmap_uuid == peer_device->comm_bitmap_uuid;
+	slots_match = connection->agreed_pro_version < 110 ||
+		!drbd_sent_bitmap_slots_changed(peer_device);
 	/* UUID_FLAG_INCONSISTENT is not relevant for the handshake, allow it to change.
 	 * UUID_FLAG_BITMAP_AUTHORITATIVE moves with the first bit set or last bit
 	 * cleared toward the peer; the handshake reads the value that was sent.
@@ -6689,7 +6760,9 @@ static enum sync_strategy drbd_uuid_compare(struct drbd_peer_device *peer_device
 			  ~(UUID_FLAG_INCONSISTENT | UUID_FLAG_BITMAP_AUTHORITATIVE));
 	if (!test_bit(INITIAL_STATE_SENT, peer_device->flags)) {
 		drbd_warn(peer_device, "Initial UUIDs and state not sent yet. Not verifying\n");
-	} else if (!uuid_matches || !flags_matches || !bitmap_matches) {
+	} else if (!uuid_matches || !flags_matches || !bitmap_matches || !slots_match) {
+		if (!slots_match)
+			drbd_warn(peer_device, "My bitmap slots changed during handshake.\n");
 		if (!uuid_matches)
 			drbd_warn(peer_device, "My current UUID changed during handshake.\n");
 		if (!bitmap_matches)
@@ -6886,10 +6959,18 @@ static enum sync_strategy drbd_uuid_compare(struct drbd_peer_device *peer_device
 	peers_current_in_my_history = uuid_in_my_history(device, peer);
 
 	if (my_current_in_peers_history && !peers_current_in_my_history) {
+		if (source_slot_covers_target(peer_device, false)) {
+			*rule = RULE_SOURCE_SLOT_SUPERSET;
+			return SYNC_TARGET_USE_BITMAP;
+		}
 		*rule = RULE_HISTORY_PEER;
 		return SYNC_TARGET_SET_BITMAP;
 	}
 	if (!my_current_in_peers_history && peers_current_in_my_history) {
+		if (source_slot_covers_target(peer_device, true)) {
+			*rule = RULE_SOURCE_SLOT_SUPERSET;
+			return SYNC_SOURCE_USE_BITMAP;
+		}
 		*rule = RULE_HISTORY_SELF;
 		return SYNC_SOURCE_SET_BITMAP;
 	}
@@ -6977,6 +7058,7 @@ static int bitmap_mod_after_handshake(struct drbd_peer_device *peer_device, enum
 {
 	struct drbd_device *device = peer_device->device;
 
+	clear_bit(CLEAR_BITMAP_ON_RECEIVE, peer_device->flags);
 	if (strategy == SYNC_SOURCE_COPY_BITMAP) {
 		int from;
 
@@ -7010,13 +7092,10 @@ static int bitmap_mod_after_handshake(struct drbd_peer_device *peer_device, enum
 		drbd_resume_io(device);
 	} else if (strategy == SYNC_TARGET_CLEAR_BITMAP) {
 		drbd_info(peer_device, "Resync source provides bitmap (node_id=%d)\n", peer_node_id);
-		if (drbd_suspend_io_receiver(peer_device))
-			return -ECONNABORTED;
-		drbd_bm_slot_lock(peer_device, "bm_clear_many_bits sync_handshake", BM_LOCK_BULK);
-		drbd_bm_clear_many_bits(peer_device, 0, -1UL);
-		drbd_bm_write(device, NULL);
-		drbd_bm_slot_unlock(peer_device);
-		drbd_resume_io(device);
+		/* Clear only once the source sends its bitmap: an aborted
+		 * handshake must keep the bits.
+		 */
+		set_bit(CLEAR_BITMAP_ON_RECEIVE, peer_device->flags);
 	} else if (strategy == SYNC_SOURCE_SET_BITMAP || strategy == SYNC_TARGET_SET_BITMAP) {
 		int err;
 
@@ -7895,11 +7974,9 @@ static enum sync_strategy drbd_sync_handshake(struct drbd_peer_device *peer_devi
 			if (peer_disk_state != D_UP_TO_DATE) {
 				struct drbd_peer_md *peer_md =
 					&device->ldev->md.peers[peer_device->node_id];
-				u64 previous = peer_md->bitmap_uuid;
 
-				if (previous) {
+				if (peer_md->bitmap_uuid) {
 					drbd_set_peer_bitmap_uuid(peer_md, 0, 0);
-					_drbd_uuid_push_history(device, previous);
 					drbd_md_mark_dirty(device);
 				}
 				drbd_info(peer_device,
@@ -9096,6 +9173,7 @@ static int receive_uuids(struct drbd_connection *connection, struct packet_info 
 		peer_device->history_uuids[i] = be64_to_cpu(p->history_uuids[i]);
 	for (; i < ARRAY_SIZE(peer_device->history_uuids); i++)
 		peer_device->history_uuids[i] = 0;
+	peer_device->history_ordered = 0;
 	peer_device->dirty_bits = be64_to_cpu(p->dirty_bits);
 	peer_device->uuid_flags = be64_to_cpu(p->uuid_flags) | UUID_FLAG_STABLE;
 	set_bit(UUIDS_RECEIVED, peer_device->flags);
@@ -9173,6 +9251,10 @@ static int receive_uuids110(struct drbd_connection *connection, struct packet_in
 		not_allocated = peer_device->uuid_flags >> UUID_FLAG_UNALLOC_SHIFT;
 		peer_device->uuid_flags &= ~UUID_FLAG_UNALLOC_MASK;
 	}
+	peer_device->history_ordered =
+		min_t(u32, (peer_device->uuid_flags & UUID_FLAG_HISTORY_ORDERED_MASK) >>
+		      UUID_FLAG_HISTORY_ORDERED_SHIFT, HISTORY_UUIDS);
+	peer_device->uuid_flags &= ~UUID_FLAG_HISTORY_ORDERED_MASK;
 
 	pos = 0;
 	for (i = 0; i < ARRAY_SIZE(peer_device->bitmap_uuids); i++) {
@@ -10006,11 +10088,50 @@ static enum alt_rv abort_local_transaction(struct drbd_connection *connection, u
 	return rv;
 }
 
+/*
+ * drbdd() has received the first TWOPC_REQUEST_V2_SIZE bytes. Receive the
+ * rest into connection->twopc_request_buf and return its length.
+ */
+static int recv_twopc_request(struct drbd_connection *connection, struct packet_info *pi)
+{
+	u8 *buf = connection->twopc_request_buf.bytes;
+	unsigned int ext_len = pi->size;
+	void *ext;
+	int err;
+
+	BUILD_BUG_ON(sizeof(struct p_twopc_request) < TWOPC_REQUEST_V2_SIZE ||
+		     sizeof(struct p_twopc_request) > DRBD_TWOPC_MAX_SIZE ||
+		     sizeof(struct p_twopc_reply) < TWOPC_REPLY_V2_SIZE ||
+		     sizeof(struct p_twopc_reply) > DRBD_TWOPC_MAX_SIZE);
+	if ((ext_len && !(connection->agreed_features & DRBD_FF_2PC_V3)) ||
+	    ext_len > DRBD_TWOPC_MAX_SIZE - TWOPC_REQUEST_V2_SIZE) {
+		drbd_err(connection, "%s: unexpected packet size %u\n",
+			 drbd_packet_name(pi->cmd), TWOPC_REQUEST_V2_SIZE + ext_len);
+		return -EINVAL;
+	}
+
+	/* copy first: the next receive may reuse the buffer behind pi->data */
+	memcpy(buf, pi->data, TWOPC_REQUEST_V2_SIZE);
+	memset(buf + TWOPC_REQUEST_V2_SIZE, 0, DRBD_TWOPC_MAX_SIZE - TWOPC_REQUEST_V2_SIZE);
+	if (ext_len) {
+		err = drbd_recv_all_warn(connection, &ext, ext_len);
+		if (err)
+			return err;
+		memcpy(buf + TWOPC_REQUEST_V2_SIZE, ext, ext_len);
+	}
+	return ext_len;
+}
+
 static int receive_twopc(struct drbd_connection *connection, struct packet_info *pi)
 {
 	struct drbd_resource *resource = connection->resource;
-	struct p_twopc_request *p = pi->data;
+	const struct p_twopc_request *p = &connection->twopc_request_buf.p;
 	struct twopc_reply reply = {0};
+	int ext_len;
+
+	ext_len = recv_twopc_request(connection, pi);
+	if (ext_len < 0)
+		return ext_len;
 
 	reply.vnr = pi->vnr;
 	reply.tid = be32_to_cpu(p->tid);
@@ -10034,12 +10155,13 @@ static int receive_twopc(struct drbd_connection *connection, struct packet_info 
 	if (pi->cmd == P_TWOPC_PREPARE)
 		clear_bit(TWOPC_RECV_SIZES_ERR, &resource->flags);
 
-	process_twopc(connection, &reply, pi, jiffies);
+	process_twopc(connection, &reply, pi, p, ext_len, jiffies);
 
 	return 0;
 }
 
-static void nested_twopc_abort(struct drbd_resource *resource, struct twopc_request *request)
+static void nested_twopc_abort(struct drbd_resource *resource, struct twopc_request *request,
+			       const u8 *fwd, unsigned int fwd_size)
 {
 	struct drbd_connection *connection;
 	u64 nodes_to_reach, reach_immediately, im;
@@ -10055,7 +10177,8 @@ static void nested_twopc_abort(struct drbd_resource *resource, struct twopc_requ
 		u64 mask = NODE_MASK(connection->peer_node_id);
 
 		if (reach_immediately & mask)
-			conn_send_twopc_request(connection, request, &resource->twopc);
+			conn_send_twopc_request(connection, request, &resource->twopc,
+						fwd, fwd_size);
 	}
 }
 
@@ -10222,12 +10345,13 @@ static bool any_neighbor_quorate(struct drbd_resource *resource)
 static void process_twopc(struct drbd_connection *connection,
 			 struct twopc_reply *reply,
 			 struct packet_info *pi,
+			 const struct p_twopc_request *p,
+			 unsigned int ext_len,
 			 unsigned long receive_jif)
 {
 	struct drbd_connection *affected_connection = connection;
 	struct drbd_resource *resource = connection->resource;
 	struct drbd_peer_device *peer_device = NULL;
-	struct p_twopc_request *p = pi->data;
 	struct twopc_state_change *state_change = &resource->twopc.state_change;
 	enum chg_state_flags flags = CS_VERBOSE | CS_LOCAL_ONLY;
 	enum drbd_state_rv rv = SS_SUCCESS;
@@ -10326,7 +10450,9 @@ retry:
 	} else if (pi->cmd == P_TWOPC_ABORT) {
 		/* crc_rc != CRC_MATCH */
 		write_unlock_irq(&resource->state_rwlock);
-		nested_twopc_abort(resource, &request);
+		/* not the transaction of resource->twopc, forward what arrived */
+		nested_twopc_abort(resource, &request, (const u8 *)p,
+				   TWOPC_REQUEST_V2_SIZE + ext_len);
 		return;
 	} else {
 		write_unlock_irq(&resource->state_rwlock);
@@ -10596,7 +10722,8 @@ match:
 			drbd_send_twopc_reply(connection, P_TWOPC_RETRY, reply);
 		} else {
 			resource->twopc_reply.state_change_failed = rv < SS_SUCCESS;
-			nested_twopc_request(resource, &request);
+			nested_twopc_request(resource, &request, (const u8 *)p,
+					     TWOPC_REQUEST_V2_SIZE + ext_len);
 		}
 	} else {
 		if (flags & CS_PREPARED) {
@@ -10607,7 +10734,8 @@ match:
 			timer_delete(&resource->twopc_timer);
 		}
 
-		nested_twopc_request(resource, &request);
+		nested_twopc_request(resource, &request, (const u8 *)p,
+				     TWOPC_REQUEST_V2_SIZE + ext_len);
 
 		if (resource->twopc.type == TWOPC_RESIZE && flags & CS_PREPARED &&
 		    !(flags & CS_ABORT)) {
@@ -11082,6 +11210,8 @@ static int receive_state(struct drbd_connection *connection, struct packet_info 
 	 */
 	prev_peer_repl_state = peer_device->last_repl_state;
 	WRITE_ONCE(peer_device->last_repl_state, peer_state.conn);
+	if (peer_state.conn != prev_peer_repl_state)
+		drbd_peer_reports_sync_target(peer_device);
 
 	read_lock_irq(&resource->state_rwlock);
 	old_peer_state = drbd_get_peer_device_state(peer_device, NOW);
@@ -11530,17 +11660,33 @@ static int receive_sync_uuid(struct drbd_connection *connection, struct packet_i
 	return 0;
 }
 
+/* Aggregate num_4k little endian words of 4k bits (see drbd_bm_merge_lel())
+ * in place into num_4k >> scale words of bitmap granularity. Destination
+ * word n is built from source words n << scale and up, so it is only written
+ * after all of its sources were read.
+ *
+ * The result is ORed over the 4k word that was at index n. That marks extra
+ * blocks, but senders before the repeat_bits() fix left the native words
+ * 0 .. (1 << scale) - 1 unexpanded at the start of each packet, and only this
+ * keeps their bits.
+ */
 static void scale_bits(unsigned long *base, unsigned int num_4k, unsigned int scale)
 {
-	unsigned int bits = num_4k * BITS_PER_LONG;
-	unsigned int sbit;
+	unsigned int num = num_4k >> scale;
+	unsigned int n, sbit;
+	unsigned long dst;
 
 	if (scale == 0)
 		return;
 
-	for (sbit = 0; sbit < bits; sbit++)
-		if (test_bit(sbit, base))
-			__set_bit(sbit >> scale, base);
+	for (n = 0; n < num; n++) {
+		dst = base[n];
+		for (sbit = (n * BITS_PER_LONG) << scale;
+		     sbit < ((n + 1) * BITS_PER_LONG) << scale; sbit++)
+			if (test_bit_le(sbit, base))
+				__set_bit_le((sbit >> scale) - n * BITS_PER_LONG, &dst);
+		base[n] = dst;
+	}
 }
 
 /*
@@ -11789,6 +11935,7 @@ static int receive_bitmap(struct drbd_connection *connection, struct packet_info
 	enum drbd_repl_state repl_state;
 	struct drbd_device *device;
 	struct bm_xfer_ctx c;
+	bool cleared;
 	int err = -EIO;
 
 	peer_device = conn_peer_device(connection, pi->vnr);
@@ -11809,7 +11956,17 @@ static int receive_bitmap(struct drbd_connection *connection, struct packet_info
 		return -EIO;
 	}
 
+	cleared = test_and_clear_bit(CLEAR_BITMAP_ON_RECEIVE, peer_device->flags) &&
+		peer_device->repl_state[NOW] == L_WF_BITMAP_T;
+	if (cleared && drbd_suspend_io_receiver(peer_device)) {
+		put_ldev(device);
+		return -ECONNABORTED;
+	}
 	drbd_bm_slot_lock(peer_device, "receive bitmap", BM_LOCK_CLEAR | BM_LOCK_BULK);
+	if (cleared) {
+		drbd_bm_clear_many_bits(peer_device, 0, -1UL);
+		drbd_resume_io(device);
+	}
 	/* you are supposed to send additional out-of-sync information
 	 * if you actually set bits during this phase */
 
@@ -11903,6 +12060,9 @@ static int receive_bitmap(struct drbd_connection *connection, struct packet_info
 
 	return 0;
  out:
+	/* Only part of the source's bitmap replaced the cleared bits */
+	if (err && cleared)
+		drbd_bm_set_many_bits(peer_device, 0, -1UL);
 	drbd_bm_slot_unlock(peer_device);
 	put_ldev(device);
 	return err;
@@ -12569,14 +12729,14 @@ static struct data_cmd drbd_cmd_handler[] = {
 	[P_OUT_OF_SYNC]     = { 0, sizeof(struct p_block_desc), receive_out_of_sync },
 	[P_CONN_ST_CHG_REQ] = { 0, sizeof(struct p_req_state), receive_req_state },
 	[P_PROTOCOL_UPDATE] = { 1, sizeof(struct p_protocol), receive_protocol },
-	[P_TWOPC_PREPARE] = { 0, sizeof(struct p_twopc_request), receive_twopc },
-	[P_TWOPC_PREP_RSZ]  = { 0, sizeof(struct p_twopc_request), receive_twopc },
-	[P_TWOPC_ABORT] = { 0, sizeof(struct p_twopc_request), receive_twopc },
+	[P_TWOPC_PREPARE] = { 1, TWOPC_REQUEST_V2_SIZE, receive_twopc },
+	[P_TWOPC_PREP_RSZ]  = { 1, TWOPC_REQUEST_V2_SIZE, receive_twopc },
+	[P_TWOPC_ABORT] = { 1, TWOPC_REQUEST_V2_SIZE, receive_twopc },
 	[P_DAGTAG]	    = { 0, sizeof(struct p_dagtag), receive_dagtag },
 	[P_UUIDS110]	    = { 1, sizeof(struct p_uuids110), receive_uuids110 },
 	[P_PEER_DAGTAG]     = { 0, sizeof(struct p_peer_dagtag), receive_peer_dagtag },
 	[P_CURRENT_UUID]    = { 0, sizeof(struct p_current_uuid), receive_current_uuid },
-	[P_TWOPC_COMMIT]    = { 0, sizeof(struct p_twopc_request), receive_twopc },
+	[P_TWOPC_COMMIT]    = { 1, TWOPC_REQUEST_V2_SIZE, receive_twopc },
 	[P_TRIM]	    = { 0, sizeof(struct p_trim), receive_Data },
 	[P_ZEROES]	    = { 0, sizeof(struct p_trim), receive_Data },
 	[P_RS_DEALLOCATED]  = { 0, sizeof(struct p_block_desc), receive_rs_deallocated },
@@ -12605,6 +12765,9 @@ static void drbdd(struct drbd_connection *connection)
 	while (get_t_state(&connection->receiver) == RUNNING) {
 		struct data_cmd const *cmd;
 
+		if (unlikely(test_bit(NET_IRQ_CPU_CHANGED, &connection->flags)) &&
+		    test_and_clear_bit(NET_IRQ_CPU_CHANGED, &connection->flags))
+			drbd_connection_established_set_cpu(connection);
 		drbd_thread_current_set_cpu(&connection->receiver);
 		update_receiver_timing_details(connection, drbd_recv_header_maybe_unplug);
 		if (drbd_recv_header_maybe_unplug(connection, &pi))
@@ -13242,17 +13405,16 @@ static void cleanup_remote_state_change(struct drbd_connection *connection)
 			timer_delete(&resource->twopc_timer);
 			__clear_remote_state_change(resource);
 		} else {
-			enum alt_rv alt_rv = abort_local_transaction(connection, 0);
-
-			if (alt_rv != ALT_LOCKED)
-				return;
+			if (abort_local_transaction(connection, 0) == ALT_LOCKED)
+				write_unlock_irq(&resource->state_rwlock);
+			return;
 		}
 	}
 	write_unlock_irq(&resource->state_rwlock);
 
 	/* for a local transaction, change_cluster_wide_state() sends the P_TWOPC_ABORTs */
-	if (remote)
-		nested_twopc_abort(resource, &request);
+	if (remote) /* this abort is our own and carries no appended fields */
+		nested_twopc_abort(resource, &request, NULL, 0);
 }
 
 /* Before cleanup_unacked_peer_requests() marks the lost primary's writes */
@@ -13811,13 +13973,14 @@ int drbd_do_features(struct drbd_connection *connection)
 			connection->peer_node_id,
 			connection->agreed_pro_version);
 
-	drbd_info(connection, "Feature flags enabled on protocol level: 0x%x%s%s%s%s%s%s\n",
+	drbd_info(connection, "Feature flags enabled on protocol level: 0x%x%s%s%s%s%s%s%s\n",
 		  connection->agreed_features,
 		  connection->agreed_features & DRBD_FF_TRIM ? " TRIM" : "",
 		  connection->agreed_features & DRBD_FF_THIN_RESYNC ? " THIN_RESYNC" : "",
 		  connection->agreed_features & DRBD_FF_WSAME ? " WRITE_SAME" : "",
 		  connection->agreed_features & DRBD_FF_WZEROES ? " WRITE_ZEROES" : "",
 		  connection->agreed_features & DRBD_FF_RESYNC_DAGTAG ? " RESYNC_DAGTAG" : "",
+		  connection->agreed_features & DRBD_FF_2PC_V3 ? " 2PC_V3" : "",
 		  connection->agreed_features & DRBD_FF_WRITE_POSTPONE ? " WRITE_POSTPONE" :
 		  connection->agreed_features ? "" : " none");
 
@@ -14310,7 +14473,11 @@ static int got_RqSReply(struct drbd_connection *connection, struct packet_info *
 static int got_twopc_reply(struct drbd_connection *connection, struct packet_info *pi)
 {
 	struct drbd_resource *resource = connection->resource;
-	struct p_twopc_reply *p = pi->data;
+	struct p_twopc_reply reply = {};
+	struct p_twopc_reply *p = &reply;
+	int i;
+
+	memcpy(p, pi->data, min_t(unsigned int, pi->size, sizeof(*p)));
 
 	write_lock_irq(&resource->state_rwlock);
 	if (resource->twopc_reply.initiator_node_id == be32_to_cpu(p->initiator_node_id) &&
@@ -14318,6 +14485,9 @@ static int got_twopc_reply(struct drbd_connection *connection, struct packet_inf
 		dynamic_drbd_dbg(connection, "Got a %s reply for state change %u\n",
 			   drbd_packet_name(pi->cmd),
 			   resource->twopc_reply.tid);
+
+		for (i = 0; i < TWOPC_OR_MERGED_WORDS; i++)
+			resource->twopc_reply.or_merged[i] |= p->or_merged[i];
 
 		if (pi->cmd == P_TWOPC_YES) {
 			struct drbd_peer_device *peer_device;
@@ -15393,6 +15563,13 @@ int drbd_flush_ack_wf(struct drbd_work *w, int unused)
 		connection->flush_ack_sequence[primary_node_id] = 0;
 		spin_unlock_irq(&connection->flush_ack_lock);
 
+		/* Not ahead of the feature packet on a connection that is
+		 * still Connecting.
+		 */
+		if (connection->cstate[NOW] < C_CONNECTING ||
+		    !test_bit(HANDSHAKE_DONE, &connection->flags))
+			continue;
+
 		if (flush_sequence) /* Active flushes use non-zero sequence numbers */
 			drbd_send_flush_requests_ack(connection, flush_sequence, primary_node_id);
 	}
@@ -15446,8 +15623,11 @@ void drbd_send_ping_wf(struct work_struct *ws)
 		container_of(ws, struct drbd_connection, send_ping_work);
 	int err;
 
-	set_rcvtimeo(connection, PING_TIMEOUT);
-	set_bit(PING_TIMEOUT_ACTIVE, &connection->flags);
+	/* A ping while one is outstanding must not extend its deadline. */
+	if (!test_bit(PING_TIMEOUT_ACTIVE, &connection->flags)) {
+		set_rcvtimeo(connection, PING_TIMEOUT);
+		set_bit(PING_TIMEOUT_ACTIVE, &connection->flags);
+	}
 	err = drbd_send_ping(connection);
 	if (err)
 		change_cstate(connection, C_NETWORK_FAILURE, CS_HARD);
@@ -15484,9 +15664,9 @@ static struct meta_sock_cmd ack_receiver_tbl[] = {
 	[P_CONN_ST_CHG_REPLY] = { sizeof(struct p_req_state_reply), got_RqSReply },
 	[P_PEER_ACK]	      = { sizeof(struct p_peer_ack), got_peer_ack },
 	[P_PEERS_IN_SYNC]     = { sizeof(struct p_peer_block_desc), got_peers_in_sync },
-	[P_TWOPC_YES]	      = { sizeof(struct p_twopc_reply), got_twopc_reply },
-	[P_TWOPC_NO]	      = { sizeof(struct p_twopc_reply), got_twopc_reply },
-	[P_TWOPC_RETRY]	      = { sizeof(struct p_twopc_reply), got_twopc_reply },
+	[P_TWOPC_YES]	      = { TWOPC_REPLY_V2_SIZE, got_twopc_reply },
+	[P_TWOPC_NO]	      = { TWOPC_REPLY_V2_SIZE, got_twopc_reply },
+	[P_TWOPC_RETRY]	      = { TWOPC_REPLY_V2_SIZE, got_twopc_reply },
 	[P_FLUSH_FORWARD]     = { sizeof(struct p_flush_forward), got_flush_forward },
 	[P_RS_DAGTAG_REACHED]     = { sizeof(struct p_block_ack), got_RSDagtagReached },
 	[P_RS_DAGTAG_UNREACHABLE] = { sizeof(struct p_block_ack), got_RSDagtagUnreachable },
@@ -15539,6 +15719,10 @@ static int decode_meta_cmd(struct drbd_connection *connection, const u8 *pos, st
 
 	cmd = &ack_receiver_tbl[pi->cmd];
 	payload_size = cmd->pkt_size;
+	if (cmd->fn == got_twopc_reply &&
+	    connection->agreed_features & DRBD_FF_2PC_V3 &&
+	    pi->size >= payload_size && pi->size <= DRBD_TWOPC_MAX_SIZE)
+		payload_size = pi->size;
 	if (pi->size != payload_size) {
 		drbd_err(connection, "Wrong packet size on meta (c: %d, l: %d)\n",
 			 pi->cmd, pi->size);
@@ -15588,6 +15772,18 @@ void drbd_control_data_ready(struct drbd_transport *transport, struct drbd_const
 
 	if (connection->cstate[NOW] < C_TEAR_DOWN)
 		return;
+
+#ifdef CONFIG_SMP
+	/* The transport calls this where it processes its completions. Called
+	 * from process context it tells nothing, e.g. for a TCP socket backlog.
+	 * Once the moves are used up, the receiver has no use for it.
+	 */
+	if (in_serving_softirq() && connection->net_irq_cpu != raw_smp_processor_id() &&
+	    READ_ONCE(connection->net_irq_cpu_moves) < DRBD_NET_IRQ_CPU_MAX_MOVES) {
+		WRITE_ONCE(connection->net_irq_cpu, raw_smp_processor_id());
+		set_bit(NET_IRQ_CPU_CHANGED, &connection->flags);
+	}
+#endif
 
 	if (connection->reassemble_buffer.avail) {
 		err = process_previous_part(connection, pool);

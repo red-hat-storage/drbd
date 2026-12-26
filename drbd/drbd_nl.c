@@ -297,6 +297,7 @@ static u64 up_to_date_nodes(struct drbd_device *device, bool op_is_fence)
 		struct drbd_peer_md *peer_md = device->ldev->md.peers;
 		int node_id;
 
+		rcu_read_lock();
 		for (node_id = 0; node_id < DRBD_NODE_ID_MAX; node_id++) {
 			struct drbd_peer_device *peer_device;
 
@@ -310,6 +311,7 @@ static u64 up_to_date_nodes(struct drbd_device *device, bool op_is_fence)
 			     peer_md[node_id].bitmap_uuid == 0))
 				mask |= NODE_MASK(node_id);
 		}
+		rcu_read_unlock();
 	} else {
 		mask = 0;
 	}
@@ -2426,6 +2428,7 @@ static struct drbd_connection *the_only_peer_with_disk(struct drbd_device *devic
 		if (peer_disks > 1)
 			return NULL;
 
+		rcu_read_lock();
 		peer_device = peer_device_by_node_id(device, node_id);
 		if (peer_device) {
 			enum drbd_disk_state pdsk = peer_device->disk_state[which];
@@ -2433,6 +2436,7 @@ static struct drbd_connection *the_only_peer_with_disk(struct drbd_device *devic
 			if (pdsk >= D_INCONSISTENT && pdsk != D_UNKNOWN)
 				connection = peer_device->connection;
 		}
+		rcu_read_unlock();
 	}
 	return connection;
 }
@@ -3232,6 +3236,8 @@ static void decode_md_9(struct meta_data_on_disk_9 *on_disk, struct drbd_md *md)
 	md->node_id = be32_to_cpu(on_disk->node_id);
 	md->al_stripes = be32_to_cpu(on_disk->al_stripes);
 	md->al_stripe_size_4k = be32_to_cpu(on_disk->al_stripe_size_4k);
+	md->history_ordered = md->prev_features & DRBD_MDFF_HISTORY_ORDERED ?
+		min_t(u32, be32_to_cpu(on_disk->history_ordered), HISTORY_UUIDS) : 0;
 
 
 	for (i = 0; i < DRBD_NODE_ID_MAX; i++) {
@@ -4874,8 +4880,10 @@ int drbd_create_peer_device_default_config(struct drbd_peer_device *peer_device)
 
 	drbd_set_peer_device_conf_defaults(conf);
 	err = adjust_resync_fifo(peer_device, conf, NULL);
-	if (err)
+	if (err) {
+		kfree(conf);
 		return err;
+	}
 
 	RCU_INIT_POINTER(peer_device->conf, conf);
 
@@ -7044,11 +7052,14 @@ int drbd_adm_cbt_start(struct drbd_adm_ctx *adm_ctx)
 		WRITE_ONCE(md->cbt.flags, md->cbt.flags | CBT_BOOKMARK_INVALID);
 		drbd_warn(device, "changed block tracking: the backing device was written to during cbt-start\n");
 	}
-	err = drbd_bm_write(device, NULL);
-	drbd_bm_unlock(device);
+	/* Bookmark first: until the cleared slot is on disk, it keeps older bits,
+	 * a superset of the writes since the bookmark.
+	 */
 	drbd_md_mark_dirty(device);
+	err = drbd_md_sync_if_dirty(device);
 	if (!err)
-		err = drbd_md_sync_if_dirty(device);
+		err = drbd_bm_write(device, NULL);
+	drbd_bm_unlock(device);
 	retcode = err ? ERR_IO_MD_DISK : NO_ERROR;
 	if (!err)
 		drbd_info(device, "changed block tracking started at bookmark %016llX (bitmap slot %d)\n",
@@ -7861,7 +7872,8 @@ int drbd_adm_new_c_uuid(struct drbd_adm_ctx *adm_ctx)
 	}
 
 	/* gen-rotate reason: OTHER (admin new-current-uuid) */
-	drbd_uuid_new_current_by_user(device); /* New current, previous to UI_BITMAP */
+	/* New current, previous to UI_BITMAP */
+	drbd_uuid_new_current_by_user(device, args.clear_bm);
 
 	if (args.force_resync) {
 		unsigned long irq_flags;

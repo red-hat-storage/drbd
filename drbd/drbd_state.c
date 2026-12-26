@@ -2705,6 +2705,37 @@ static bool drbd_change_to_inconsistent(enum drbd_disk_state *disk_state,
 		(disk_state[NEW] == D_INCONSISTENT && cstate[NEW] == C_CONNECTED);
 }
 
+static bool peer_is_sync_target(enum drbd_repl_state peer_repl_state)
+{
+	switch (peer_repl_state) {
+	case L_WF_BITMAP_T:
+	case L_STARTING_SYNC_T:
+	case L_WF_SYNC_UUID:
+	case L_SYNC_TARGET:
+	case L_PAUSED_SYNC_T:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* As sync source we lower the peer disk state ourselves. Until the peer
+ * reports a sync target state, neither persist nor keep that on its own.
+ */
+static bool peer_outdated_unconfirmed(struct drbd_peer_device *peer_device,
+				      enum which_state which)
+{
+	switch (peer_device->repl_state[which]) {
+	case L_WF_BITMAP_S:
+	case L_STARTING_SYNC_S:
+	case L_SYNC_SOURCE:
+	case L_PAUSED_SYNC_S:
+		return !peer_is_sync_target(READ_ONCE(peer_device->last_repl_state));
+	default:
+		return false;
+	}
+}
+
 static void sanitize_state(struct drbd_resource *resource)
 {
 	enum drbd_role *role = resource->role;
@@ -2825,7 +2856,9 @@ stay_negotiating:
 			if (repl_state[NEW] < L_ESTABLISHED) {
 				peer_device->resync_susp_peer[NEW] = false;
 				if (peer_disk_state[NEW] > D_UNKNOWN ||
-				    peer_disk_state[NEW] < D_INCONSISTENT)
+				    peer_disk_state[NEW] < D_INCONSISTENT ||
+				    (peer_disk_state[NEW] == peer_disk_state[OLD] &&
+				     peer_outdated_unconfirmed(peer_device, OLD)))
 					peer_disk_state[NEW] = D_UNKNOWN;
 			}
 			if (repl_state[OLD] >= L_ESTABLISHED && repl_state[NEW] < L_ESTABLISHED) {
@@ -3701,17 +3734,18 @@ static bool test_and_assign_bit(int nr, unsigned long *addr, bool value)
 }
 
 /* Bring the peer's meta-data flags in line with the new state. */
-static void update_peer_md_flags(struct drbd_peer_device *peer_device)
+static void update_peer_md_flags(struct drbd_peer_device *peer_device, enum which_state which)
 {
 	struct drbd_device *device = peer_device->device;
 	unsigned long *mdf = &device->ldev->md.peers[peer_device->node_id].flags;
-	enum drbd_disk_state pdsk = peer_device->disk_state[NEW];
+	enum drbd_disk_state pdsk = peer_device->disk_state[which];
 	bool changed;
 
 	changed = test_and_assign_bit(__MDF_PEER_CONNECTED, mdf,
-			peer_device->repl_state[NEW] > L_OFF);
-	changed |= test_and_assign_bit(__MDF_PEER_OUTDATED, mdf,
-			pdsk >= D_INCONSISTENT && pdsk <= D_OUTDATED);
+			peer_device->repl_state[which] > L_OFF);
+	if (!peer_outdated_unconfirmed(peer_device, which))
+		changed |= test_and_assign_bit(__MDF_PEER_OUTDATED, mdf,
+				pdsk >= D_INCONSISTENT && pdsk <= D_OUTDATED);
 	changed |= test_and_assign_bit(__MDF_PEER_FENCING, mdf,
 			peer_device->connection->fencing_policy != FP_DONT_CARE);
 
@@ -3726,6 +3760,23 @@ static void update_peer_md_flags(struct drbd_peer_device *peer_device)
 
 	if (changed)
 		drbd_md_mark_dirty(device);
+}
+
+/* Persist the MDF_PEER_OUTDATED that peer_outdated_unconfirmed() held back */
+void drbd_peer_reports_sync_target(struct drbd_peer_device *peer_device)
+{
+	struct drbd_resource *resource = peer_device->device->resource;
+
+	if (!peer_is_sync_target(READ_ONCE(peer_device->last_repl_state)))
+		return;
+	if (!get_ldev(peer_device->device))
+		return;
+	read_lock_irq(&resource->state_rwlock);
+	if (peer_device->device->disk_state[NOW] != D_NEGOTIATING &&
+	    peer_device->bitmap_index != -1)
+		update_peer_md_flags(peer_device, NOW);
+	read_unlock_irq(&resource->state_rwlock);
+	put_ldev(peer_device->device);
 }
 
 /**
@@ -3999,7 +4050,7 @@ static unsigned int finish_state_change(struct drbd_resource *resource, const ch
 
 			if (disk_state[NEW] != D_NEGOTIATING && get_ldev(device)) {
 				if (peer_device->bitmap_index != -1)
-					update_peer_md_flags(peer_device);
+					update_peer_md_flags(peer_device, NEW);
 
 				/* Peer was forced D_UP_TO_DATE & R_PRIMARY, consider to resync */
 				if (disk_state[OLD] == D_INCONSISTENT &&
@@ -5677,7 +5728,7 @@ static int w_after_state_change(struct drbd_work *w, int unused)
 		if (cstate[OLD] != C_CONNECTED && cstate[NEW] == C_CONNECTED) {
 			read_lock_irq(&resource->state_rwlock);
 			if (connection->cstate[NOW] == C_CONNECTED)
-				queue_work(connection->ack_sender, &connection->peer_ack_work);
+				drbd_queue_ack_sender_work(connection, &connection->peer_ack_work);
 			read_unlock_irq(&resource->state_rwlock);
 		}
 
@@ -5845,7 +5896,7 @@ change_peer_state(struct drbd_connection *connection, int vnr,
 
 static enum drbd_state_rv
 __cluster_wide_request(struct drbd_resource *resource, struct twopc_request *request,
-		       u64 reach_immediately)
+		       u64 reach_immediately, const u8 *fwd, unsigned int fwd_size)
 {
 	enum drbd_packet cmd = request->cmd;
 	struct drbd_connection *connection;
@@ -5870,7 +5921,7 @@ __cluster_wide_request(struct drbd_resource *resource, struct twopc_request *req
 		else
 			continue;
 
-		err = conn_send_twopc_request(connection, request, &resource->twopc);
+		err = conn_send_twopc_request(connection, request, &resource->twopc, fwd, fwd_size);
 		if (err) {
 			clear_bit(TWOPC_PREPARED, &connection->flags);
 			wake_up(&resource->work.q_wait);
@@ -6092,11 +6143,13 @@ check_primaries_distances(struct drbd_resource *resource)
 
 			if (!(common_server & NODE_MASK(node_id)))
 				continue;
-			connection = drbd_connection_by_node_id(resource, node_id);
-			if (!connection)
-				continue;
-
 			rcu_read_lock();
+			connection = drbd_connection_by_node_id(resource, node_id);
+			if (!connection) {
+				rcu_read_unlock();
+				continue;
+			}
+
 			nc = rcu_dereference(connection->transport.net_conf);
 			two_primaries = nc ? nc->two_primaries : false;
 			rcu_read_unlock();
@@ -6193,7 +6246,7 @@ static void twopc_phase2(struct drbd_resource *resource,
 		/* The peer will not learn the verdict, and nothing else has
 		 * told the state machine that this connection is gone.
 		 */
-		if (conn_send_twopc_request(connection, request, twopc))
+		if (conn_send_twopc_request(connection, request, twopc, NULL, 0))
 			change_cstate(connection, C_NETWORK_FAILURE, CS_HARD);
 	}
 }
@@ -6446,7 +6499,7 @@ retry:
 
 	D_ASSERT(resource, !test_bit(TWOPC_WORK_PENDING, &resource->flags));
 	begin_remote_state_change(resource, &irq_flags);
-	rv = __cluster_wide_request(resource, &request, reach_immediately);
+	rv = __cluster_wide_request(resource, &request, reach_immediately, NULL, 0);
 
 	/* Some peers may have accepted the P_TWOPC_PREPARE even if the change
 	 * as a whole fails below; remember so that we abort it on them.
@@ -6763,7 +6816,7 @@ retry:
 		  (unsigned long long)local_max_size >> 1,
 		  (unsigned long long)new_user_size >> 1);
 
-	rv = __cluster_wide_request(resource, &request, reach_immediately);
+	rv = __cluster_wide_request(resource, &request, reach_immediately, NULL, 0);
 
 	have_peers = rv == SS_CW_SUCCESS;
 	if (have_peers) {
@@ -6998,7 +7051,8 @@ void drbd_maybe_cluster_wide_reply(struct drbd_resource *resource)
 }
 
 enum drbd_state_rv
-nested_twopc_request(struct drbd_resource *resource, struct twopc_request *request)
+nested_twopc_request(struct drbd_resource *resource, struct twopc_request *request,
+		     const u8 *fwd, unsigned int fwd_size)
 {
 	u64 nodes_to_reach, reach_immediately;
 	enum drbd_packet cmd = request->cmd;
@@ -7012,7 +7066,7 @@ nested_twopc_request(struct drbd_resource *resource, struct twopc_request *reque
 	request->nodes_to_reach = nodes_to_reach;
 	write_unlock_irq(&resource->state_rwlock);
 
-	rv = __cluster_wide_request(resource, request, reach_immediately);
+	rv = __cluster_wide_request(resource, request, reach_immediately, fwd, fwd_size);
 	have_peers = rv == SS_CW_SUCCESS;
 	if (cmd == P_TWOPC_PREPARE || cmd == P_TWOPC_PREP_RSZ) {
 		write_lock_irq(&resource->state_rwlock);

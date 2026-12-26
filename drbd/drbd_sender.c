@@ -251,7 +251,7 @@ void drbd_endio_write_sec_final(struct drbd_peer_request *peer_req)
 
 	read_lock_irqsave(&connection->resource->state_rwlock, flags);
 	if (connection->cstate[NOW] == C_CONNECTED)
-		queue_work(connection->ack_sender, &connection->send_acks_work);
+		drbd_queue_ack_sender_work(connection, &connection->send_acks_work);
 	else
 		disconnecting = true;
 	read_unlock_irqrestore(&connection->resource->state_rwlock, flags);
@@ -1888,7 +1888,7 @@ void drbd_ping_peer(struct drbd_connection *connection)
 	change_cstate(connection, C_NETWORK_FAILURE, CS_HARD);
 }
 
-/* caller needs to hold rcu_read_lock, state_rwlock, adm_mutex or conf_update */
+/* caller needs to hold rcu_read_lock or state_rwlock */
 struct drbd_peer_device *peer_device_by_node_id(struct drbd_device *device, int node_id)
 {
 	struct drbd_peer_device *peer_device;
@@ -2228,6 +2228,7 @@ void drbd_resync_finished(struct drbd_peer_device *peer_device,
 				for (i = 0; i < ARRAY_SIZE(peer_device->history_uuids); i++)
 					peer_device->history_uuids[i] =
 						drbd_history_uuid(device, i);
+				peer_device->history_ordered = device->ldev->md.history_ordered;
 
 				drbd_uuid_adopt_deferred(peer_device);
 			} else {

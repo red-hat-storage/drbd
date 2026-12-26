@@ -823,6 +823,7 @@ enum peer_device_flag {
 	BITMAP_HELD_AT_PRIMARY_LOSS, /* had bits before the last lost primary */
 	UNSTABLE_RESYNC,	/* Sync source went unstable during resync. */
 	WF_BITMAP_T_WATCHED,	/* drbd_resync() decided L_WF_BITMAP_T on its own */
+	CLEAR_BITMAP_ON_RECEIVE, /* the source's bitmap replaces this slot's bits */
 	PEER_UPGRADE_PREDICTED,	/* Recorded the peer UpToDate before its P_STATE */
 	REHANDSHAKE_OUTDATED,	/* Our disk rose next to this Outdated peer;
 				 * rehandshake_work runs the handshake again
@@ -1039,6 +1040,8 @@ struct drbd_md {
 
 	struct drbd_peer_md peers[DRBD_NODE_ID_MAX];
 	u64 history_uuids[HISTORY_UUIDS];
+	/* The newest history_ordered entries are current UUIDs this node left, in that order */
+	u32 history_ordered;
 	struct drbd_cbt_md cbt;
 	/* Current UUIDs this node left since attach, oldest first. Not on disk. */
 	u64 retired_uuids[DRBD_RETIRED_UUIDS];
@@ -1138,6 +1141,7 @@ enum connection_flag {
 			     * behind that walk.
 			     */
 	PING_TIMEOUT_ACTIVE,
+	NET_IRQ_CPU_CHANGED,	/* net_irq_cpu changed, reconsider the CPU of the threads */
 	CONN_PRE_110,		/* agreed on a protocol below 110: the only connection */
 	HANDSHAKE_DONE,		/* Features agreed, and the peer authenticated if configured. */
 };
@@ -1169,6 +1173,13 @@ enum resource_flag {
 
 enum which_state { NOW, OLD = NOW, NEW };
 
+#define TWOPC_OR_MERGED_WORDS ARRAY_SIZE(((struct p_twopc_reply *)0)->or_merged)
+
+static inline u64 twopc_or_merged(const __be64 *or_merged, int word)
+{
+	return be64_to_cpu(or_merged[word]);
+}
+
 enum twopc_type {
 	TWOPC_STATE_CHANGE,
 	TWOPC_RESIZE,
@@ -1195,6 +1206,8 @@ struct twopc_reply {
 			u64 common_reachable_nodes;
 		};
 	};
+	/* in wire byte order, see struct p_twopc_reply */
+	__be64 or_merged[TWOPC_OR_MERGED_WORDS];
 	unsigned int is_disconnect:1;
 	unsigned int is_connect:1;
 	unsigned int is_aborted:1;
@@ -1496,6 +1509,7 @@ struct drbd_connection {
 	struct drbd_thread receiver;
 	struct drbd_thread sender;
 	struct workqueue_struct *ack_sender;
+	int ack_sender_cpu;	/* selects the NUMA node the ack_sender runs on */
 	struct work_struct peer_ack_work;
 
 	/* Work for sending P_OUT_OF_SYNC for the writes on resource->send_oos */
@@ -1676,6 +1690,13 @@ struct drbd_connection {
 
 	unsigned int peer_node_id;
 
+	/* CPU on which the transport delivers control stream data in softirq
+	 * context, -1 while unknown; and how often the threads moved because
+	 * of it.
+	 */
+	int net_irq_cpu;
+	unsigned int net_irq_cpu_moves;
+
 	struct drbd_mutable_buffer reassemble_buffer;
 	struct { /* one meta packet: header and payload */
 		struct p_header100 header;
@@ -1689,9 +1710,16 @@ struct drbd_connection {
 			struct p_peer_ack peer_ack;
 			struct p_peer_block_desc peer_block_desc;
 			struct p_twopc_reply twopc_reply;
+			u8 twopc_reply_max[DRBD_TWOPC_MAX_SIZE];
 			struct p_flush_forward flush_forward;
 		} payload;
 	} reassemble_buffer_bytes;
+
+	/* the two-phase-commit request being processed by the receiver thread */
+	union {
+		struct p_twopc_request p;
+		u8 bytes[DRBD_TWOPC_MAX_SIZE];
+	} twopc_request_buf;
 
 	/* Used when a network namespace is removed to track all connections
 	 * that need disconnecting. */
@@ -1860,6 +1888,7 @@ struct drbd_peer_device {
 	u64 current_uuid;
 	u64 bitmap_uuids[DRBD_PEERS_MAX];
 	u64 history_uuids[HISTORY_UUIDS];
+	u32 history_ordered; /* how many of the newest history_uuids the peer vouches for */
 	u64 dirty_bits;
 	u64 uuid_flags;
 	u64 uuid_node_mask; /* might be authoritative_nodes or weak_nodes */
@@ -1871,6 +1900,8 @@ struct drbd_peer_device {
 	struct mutex peer_attach_send_mutex;
 	u64 comm_bitmap_uuid;
 	int comm_day0_node_id; /* communicated day0 slot, or -1 */
+	/* communicated bitmap UUID of every slot, 0 where none was sent */
+	u64 comm_bitmap_uuids[DRBD_NODE_ID_MAX];
 	union drbd_state comm_state;
 
 #ifdef CONFIG_DEBUG_FS
@@ -1975,9 +2006,6 @@ struct drbd_device {
 #endif
 	struct ratelimit_state ratelimit[__D_RL_D_N];
 
-	unsigned int vnr;	/* volume number within the resource */
-	unsigned int minor;	/* device minor number */
-
 	struct kref kref;
 	struct kref_debug_info kref_debug;
 
@@ -2034,9 +2062,6 @@ struct drbd_device {
 	int bcast_cstate_new_84;
 #endif
 
-	/* configured by drbdsetup */
-	struct drbd_backing_dev *ldev; /* enclose accessing code in get_ldev() / put_ldev() */
-
 	/* Used to close backing devices and destroy related structures. */
 	struct work_struct ldev_destroy_work;
 
@@ -2047,57 +2072,74 @@ struct drbd_device {
 	struct work_struct rehandshake_work;
 
 	struct request_queue *rq_queue;
-	struct gendisk	    *vdisk;
 
 	unsigned long last_reattach_jif;
 	struct timer_list md_sync_timer;
 	struct timer_list request_timer;
 
-	enum drbd_disk_state disk_state[2];
-	wait_queue_head_t misc_wait;
-	unsigned int read_cnt;
-	unsigned int writ_cnt;
-	unsigned int al_writ_cnt;
-	unsigned int bm_writ_cnt;
 	unsigned int multi_bio_cnt; /* peer_reqs that needed multiple bios */
-	atomic_t ap_bio_cnt[2];	 /* Requests we need to complete. [READ] and [WRITE] */
-	atomic_t local_cnt;	 /* Waiting for local completion */
 	unsigned int cbt_flush_writ_cnt; /* writ_cnt at the last cbt-flush */
-	atomic_t ap_actlog_cnt;  /* Requests waiting for activity log */
-	atomic_t wait_for_actlog; /* Peer requests waiting for activity log */
-	/* worst case extent count needed to satisfy both requests and peer requests
-	 * currently waiting for the activity log */
-	atomic_t wait_for_actlog_ecnt;
-
-	atomic_t suspend_cnt;	/* recursive suspend counter, if non-zero, IO will be blocked. */
-
-	/* Interval trees of pending requests */
-	spinlock_t interval_lock;
-	struct rb_root read_requests; /* Local reads */
-	struct rb_root requests; /* Local and peer writes, resync operations etc. */
-
-	/* for statistics and timeouts */
-	/* [0] read, [1] write */
-	spinlock_t pending_completion_lock;
-	struct list_head pending_master_completion[2];
-	struct list_head pending_completion[2];
-
-	struct drbd_bitmap *bitmap; /* enclose accessing code in get_ldev() / put_ldev() */
 	/* We may want to report on resync progress
 	 * even after we detached again (bitmap == NULL).
 	 * Cache the last bitmap block size here.
 	 */
 	unsigned int last_bm_block_shift;
 
+	/*
+	 * The members up to md_io are grouped by who writes them in the I/O
+	 * path, one group per cache line, so that the submitters, the sender
+	 * and the completion contexts do not invalidate each other's lines
+	 * more than necessary.
+	 *
+	 * Read by every request, written by configuration and state changes
+	 * only.
+	 */
+	unsigned int vnr ____cacheline_aligned_in_smp;	/* volume number within the resource */
+	unsigned int minor;	/* device minor number */
+	/* configured by drbdsetup */
+	struct drbd_backing_dev *ldev; /* enclose accessing code in get_ldev() / put_ldev() */
+	struct gendisk	    *vdisk;
+	enum drbd_disk_state disk_state[2];
+	struct drbd_bitmap *bitmap; /* enclose accessing code in get_ldev() / put_ldev() */
+	struct lru_cache *act_log;	/* activity log */
 	int open_cnt;
 	bool writable;
+	bool cached_err_io; /* complete all IOs with error */
+	atomic_t suspend_cnt;	/* recursive suspend counter, if non-zero, IO will be blocked. */
+
+	/* Counted per request */
+	/* Requests we need to complete. [READ] and [WRITE] */
+	atomic_t ap_bio_cnt[2] ____cacheline_aligned_in_smp;
+	atomic_t local_cnt;	 /* Waiting for local completion */
+	atomic_t ap_actlog_cnt;  /* Requests waiting for activity log */
+	atomic_t wait_for_actlog; /* Peer requests waiting for activity log */
+	/* worst case extent count needed to satisfy both requests and peer requests
+	 * currently waiting for the activity log */
+	atomic_t wait_for_actlog_ecnt;
+	unsigned int read_cnt;
+	unsigned int writ_cnt;
+	unsigned int al_writ_cnt;
+	unsigned int bm_writ_cnt;
+	wait_queue_head_t misc_wait;
+
+	/* Interval trees of pending requests */
+	spinlock_t interval_lock ____cacheline_aligned_in_smp;
+	struct rb_root read_requests; /* Local reads */
+	struct rb_root requests; /* Local and peer writes, resync operations etc. */
+
+	/* for statistics and timeouts */
+	/* [0] read, [1] write */
+	spinlock_t pending_completion_lock ____cacheline_aligned_in_smp;
+	struct list_head pending_master_completion[2];
+	struct list_head pending_completion[2];
+
+	spinlock_t al_lock ____cacheline_aligned_in_smp;
+	wait_queue_head_t al_wait;
+
 	/* FIXME clean comments, restructure so it is more obvious which
 	 * members are protected by what */
 
-	struct drbd_md_io md_io;
-	spinlock_t al_lock;
-	wait_queue_head_t al_wait;
-	struct lru_cache *act_log;	/* activity log */
+	struct drbd_md_io md_io ____cacheline_aligned_in_smp;
 	unsigned al_histogram[AL_UPDATES_PER_TRANSACTION+1];
 	unsigned int al_tr_number;
 	int al_tr_cycle;
@@ -2162,7 +2204,6 @@ struct drbd_device {
 				 * reconciliation direction
 				 */
 	bool cached_state_unstable; /* updates with each state change */
-	bool cached_err_io; /* complete all IOs with error */
 	sector_t auto_grow_asked; /* the backing-device maximum a cluster-wide
 				   * size change already answered for; see
 				   * drbd_auto_grow().  No lock: a lost update
@@ -2292,13 +2333,26 @@ enum dds_flags {
 };
 struct meta_data_on_disk_9;
 
+/* Give up when the transport keeps following us, e.g. with accelerated RFS,
+ * or when the completions of multiple paths alternate between CPUs.
+ */
+#define DRBD_NET_IRQ_CPU_MAX_MOVES 3
+
 int drbd_thread_start(struct drbd_thread *thi);
+static inline bool drbd_queue_ack_sender_work(struct drbd_connection *connection,
+					      struct work_struct *work)
+{
+	return queue_work_on(connection->ack_sender_cpu, connection->ack_sender, work);
+}
+
 void _drbd_thread_stop(struct drbd_thread *thi, int restart, int wait);
 void drbd_thread_consume_restart(struct drbd_thread *thi);
 #ifdef CONFIG_SMP
 void drbd_thread_current_set_cpu(struct drbd_thread *thi);
+void drbd_connection_established_set_cpu(struct drbd_connection *connection);
 #else
 #define drbd_thread_current_set_cpu(A) ({})
+static inline void drbd_connection_established_set_cpu(struct drbd_connection *connection) { }
 #endif
 int tl_release(struct drbd_connection *connection, uint64_t o_block_id,
 	       uint64_t y_block_id, unsigned int barrier_nr,
@@ -2381,8 +2435,8 @@ void __drbd_uuid_set_bitmap(struct drbd_peer_device *peer_device, u64 val);
 void _drbd_uuid_set_bitmap(struct drbd_peer_device *peer_device, u64 val);
 void _drbd_uuid_set_current(struct drbd_device *device, u64 val);
 enum drbd_mint_outcome drbd_uuid_new_current(struct drbd_device *device, bool forced);
-void drbd_uuid_new_current_by_user(struct drbd_device *device);
-bool _drbd_uuid_push_history(struct drbd_device *device, u64 val);
+void drbd_uuid_new_current_by_user(struct drbd_device *device, bool clear_bm);
+bool drbd_sent_bitmap_slots_changed(struct drbd_peer_device *peer_device);
 u64 _drbd_uuid_pull_history(struct drbd_peer_device *peer_device);
 void drbd_set_peer_bitmap_uuid(struct drbd_peer_md *peer_md, u64 bitmap_uuid, u64 dagtag);
 int drbd_day0_node_id(struct drbd_md *md, int exclude);
@@ -3334,7 +3388,8 @@ int conn_send_state_req(struct drbd_connection *connection, int vnr,
 			union drbd_state val);
 int conn_send_twopc_request(struct drbd_connection *connection,
 			    struct twopc_request *request,
-			    const struct twopc_state *twopc);
+			    const struct twopc_state *twopc,
+			    const u8 *fwd, unsigned int fwd_size);
 int drbd_send_peer_ack(struct drbd_connection *connection, u64 mask,
 		       u64 dagtag_sector);
 
