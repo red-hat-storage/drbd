@@ -21,7 +21,7 @@ const char *drbd_buildtag(void);
 		      DRBD_FF_RESYNC_WITHOUT_REPLICATION | \
 		      DRBD_FF_BM_BLOCK_SHIFT |\
 		      DRBD_FF_RECONCILE_RECONNECT | DRBD_FF_WRITE_POSTPONE | \
-		      DRBD_FF_RECONCILE_PRIMARY)
+		      DRBD_FF_RECONCILE_PRIMARY | DRBD_FF_2PC_V3)
 
 #define PRO_VERSION_8_MIN 86
 #define PRO_VERSION_8_MAX 101
@@ -43,6 +43,6 @@ const char *drbd_buildtag(void);
 
 /* Features supported in meta data format. */
 #define DRBD_MD_FEATURES (DRBD_MDFF_DIVERGENCE_BITMAP | DRBD_MDFF_BITMAP_AUTHORITATIVE | \
-			  DRBD_MDFF_CBT)
+			  DRBD_MDFF_CBT | DRBD_MDFF_HISTORY_ORDERED)
 
 #endif
