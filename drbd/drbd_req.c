@@ -120,7 +120,7 @@ static void queue_peer_ack_send(struct drbd_resource *resource,
 			peer_ack->pending_mask |= NODE_MASK(node_id);
 
 		peer_ack->queued_mask |= NODE_MASK(node_id);
-		queue_work(connection->ack_sender, &connection->peer_ack_work);
+		drbd_queue_ack_sender_work(connection, &connection->peer_ack_work);
 	}
 	rcu_read_unlock();
 }
@@ -525,6 +525,13 @@ void drbd_release_conflicts(struct drbd_device *device, struct drbd_interval *re
 				(unsigned long long) release_interval->sector, release_interval->size);
 
 		if (test_bit(INTERVAL_SUBMIT_CONFLICT_QUEUED, &i->flags))
+			continue;
+
+		/* Queued by whoever canceled it. Once the conflict submitter
+		 * has taken it off the list it owns it, and frees it after
+		 * dropping interval_lock: queueing it again would free it twice.
+		 */
+		if (test_bit(INTERVAL_CANCELED, &i->flags))
 			continue;
 
 		/* Verify requests never wait for conflicting intervals. If
@@ -1001,6 +1008,15 @@ static void mod_rq_state(struct drbd_request *req, struct bio_and_error *m,
 	/* apply */
 	spin_lock(&req->rq_lock); /* local IRQ already disabled */
 
+	/* Confirm-before-complete: a completion hold (RQ_UNCONF_GEN) is only
+	 * valid in exchange for the RQ_NET_PENDING it clears. A late ack for a
+	 * write that is no longer pending (protocol A write acked because the
+	 * peer is in resync) must not re-arm completion of a completed request.
+	 */
+	if ((set_local & RQ_UNCONF_GEN) && idx != -1 &&
+	    !(req->net_rq_state[idx] & RQ_NET_PENDING))
+		set_local &= ~(RQ_COMPLETION_SUSP | RQ_UNCONF_GEN);
+
 	old_local = req->local_rq_state;
 	req->local_rq_state &= ~clear_local;
 	req->local_rq_state |= set_local;
@@ -1258,7 +1274,7 @@ static void recheck_flush_answer(struct drbd_connection *connection)
 
 	if (resource->cached_susp && READ_ONCE(connection->flush_sequence) &&
 	    connection->cstate[NOW] == C_CONNECTED)
-		queue_work(connection->ack_sender, &connection->peer_ack_work);
+		drbd_queue_ack_sender_work(connection, &connection->peer_ack_work);
 }
 
 /* obviously this could be coded as many single functions
@@ -2479,7 +2495,7 @@ static bool inc_ap_bio_cond(struct drbd_device *device, int rw)
 		return false;
 
 	/* check need for new current uuid _AFTER_ ensuring IO is not suspended via may_inc_ap_bio */
-	if (drbd_gen_obligation_outstanding(device)) {
+	if (rw == WRITE && drbd_gen_obligation_outstanding(device)) {
 		if (drbd_gen_obligation_mint_start(device))
 			drbd_device_post_work(device, MAKE_NEW_CUR_UUID);
 
